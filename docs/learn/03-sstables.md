@@ -193,6 +193,8 @@ index_offset u64 | index_size u64 | filter_offset u64 | filter_size u64 | versio
 > ```
 >
 > The filter handle is now either `(0, 0)` (no filter) or points at a real block with its own CRC. Version 1 tables are rejected with "unsupported format version 1". The lesson: reserving a slot only saves a format change for the feature you predicted. A version number is what saves you from the ones you didn't. Chapter 04 covers the filter and `max_seqno`.
+>
+> *And changed again in milestone 5:* the manifest (chapter 05) now records the last sequence number, so `open` no longer needs the footer for it. `max_seqno` stayed, as a cross-check against the manifest. The format didn't change a third time.
 
 Every byte of a table is therefore covered by a CRC or a fixed value. `every_byte_flip_is_detected` proves it: it flips each byte of a real table in turn (about 6,400 positions in milestone 3; 6,835 since milestone 4 added the filter block) and requires that opening plus a full scan returns an error, every time.
 

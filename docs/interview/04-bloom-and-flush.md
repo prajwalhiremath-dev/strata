@@ -38,6 +38,8 @@ If both exist after a crash, recovery replays the log but skips every seqno at o
 
 A leftover `.tmp` is deleted at open; nothing relied on it, because the log was still there.
 
+*Since milestone 5:* step 3 writes `N.sst` directly, and a synced manifest edit (`add N`, `log_number = new log`) is the commit point before step 4. Recovery doesn't skip seqnos any more: it simply doesn't replay logs below `log_number`. See interview notes 05.
+
 ---
 
 ### 4. Why write to a temp file and rename? Why sync the directory afterwards?
@@ -49,6 +51,8 @@ A leftover `.tmp` is deleted at open; nothing relied on it, because the log was 
 The sync after the rename matters even though a later step syncs the directory again. POSIX doesn't order unsynced directory changes, so the later deletion of the log could reach the disk while the rename doesn't, and then the data is in neither place.
 
 strata's first crash simulator couldn't see this, because it treated a directory sync as an atomic snapshot. Removing that sync passed every test until a "reordered" crash mode was added.
+
+*Since milestone 5* tables aren't renamed at all: the manifest decides what's live, so a half-written table is just an unlisted orphan. The same reasoning now applies to replacing `CURRENT` (interview notes 05).
 
 ---
 
@@ -84,6 +88,6 @@ The general trade is memory against I/O and lookup steps.
 
 After a flush and a clean reopen, every log can be empty, so replay alone would restart the counter at 0. New writes would then get seqnos *older* than versions already on disk, and reads would return stale data.
 
-strata stores each table's highest seqno (`max_seqno`) in its footer, and open sets the counter to `max(highest in any table, highest replayed)`. LevelDB keeps the last sequence number in its MANIFEST instead. Either way, the counter must be recoverable from what survives, not only from the logs.
+In milestone 4, strata stored each table's highest seqno (`max_seqno`) in its footer, and open set the counter to `max(highest in any table, highest replayed)`. Since milestone 5 it does what LevelDB does: the manifest records `last_sequence` with every edit, and the footer value is a cross-check (a listed table with a newer seqno is corruption). Either way, the counter must be recoverable from what survives, not only from the logs.
 
 A test for this has to reopen with **no** writes in between. strata's first version reopened straight after each write, so replay always restored the counter, and the bug it was meant to catch slipped past.

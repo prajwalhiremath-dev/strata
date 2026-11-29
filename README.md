@@ -4,7 +4,7 @@ An embedded key-value storage engine in Rust, built from scratch on a **log-stru
 
 I'm building it in small milestones. Each milestone has its own code, tests and a learning chapter that explains what the layer does, why it's designed that way, and which alternatives were rejected.
 
-> **Status:** milestone 4 of 11. Durable writes through a checksummed write-ahead log, full memtables flushed to on-disk sorted tables (SSTables) in level 0, and a bloom filter per table so lookups skip tables that can't hold the key. Crash recovery is tested at every filesystem step of a flush and of open, including crashes that persist directory changes out of order. Next: a manifest that records which files are live. See the [milestone table](docs/specs/2026-11-18-lsm-engine-design.md#8-milestones-each-ends-at-a-stop-point).
+> **Status:** milestone 5 of 11. Durable writes through a checksummed write-ahead log, full memtables flushed to sorted tables (SSTables) with a bloom filter each, and a **manifest** that records which tables are live, so every change to the file set commits in one atomic step. Crash recovery is tested at every filesystem step of a first-ever open, a normal open and a flush, including crashes that persist directory changes out of order. Next: merging iterators and streaming range scans. See the [milestone table](docs/specs/2026-11-18-lsm-engine-design.md#8-milestones-each-ends-at-a-stop-point).
 
 ![strata architecture](docs/specs/strata-architecture.svg)
 
@@ -39,7 +39,10 @@ cargo run --release --example write_patterns   # chapter 00 experiment
 cargo run --release --example crash_demo -- write /tmp/strata-demo always   # chapter 02: kill -9 it, then `verify`
 cargo run --release --example sst_layout                                     # chapter 03: restart interval vs file size
 cargo run --release --example bloom_demo                                     # chapter 04: filter size vs false positives, flushes
+cargo run --release --example manifest_demo                                  # chapter 05: manifest edits, walking a flush's commit point
 ```
+
+Database directories from before milestone 5 (no `CURRENT` file) are refused with "CURRENT is missing". There's no migration, so remove an old demo directory before reusing it: `rm -rf /tmp/strata-demo`.
 
 ## License
 

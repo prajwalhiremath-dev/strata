@@ -48,8 +48,9 @@ pub(crate) struct Footer {
     pub(crate) index: BlockHandle,
     /// The bloom filter block, or (0, 0) when the table has none.
     pub(crate) filter: BlockHandle,
-    /// Highest sequence number of any entry (0 for an empty table). Lets
-    /// `open` restore the sequence counter after every log is gone.
+    /// Highest sequence number of any entry (0 for an empty table). Since
+    /// milestone 5 the manifest restores the sequence counter; open checks
+    /// this against the manifest's `last_sequence` as a consistency check.
     pub(crate) max_seqno: SeqNo,
 }
 

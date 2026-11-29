@@ -4,6 +4,14 @@
 >
 > **Code:** [`src/sstable/bloom.rs`](../../src/sstable/bloom.rs) (the filter) · [`src/sstable/format.rs`](../../src/sstable/format.rs) (footer v2) · [`src/db/mod.rs`](../../src/db/mod.rs) (read state, read path, write trigger) · [`src/db/flush.rs`](../../src/db/flush.rs) (writing a table, the flush steps) · [`src/db/recovery.rs`](../../src/db/recovery.rs) (open) · [`src/db/files.rs`](../../src/db/files.rs) (file names) · [`src/fs/sim.rs`](../../src/fs/sim.rs) (`rename`, `crash_reordered`) · [`tests/flush.rs`](../../tests/flush.rs) · [`examples/bloom_demo.rs`](../../examples/bloom_demo.rs)
 
+> **Changed in milestone 5** (chapter 05). This chapter describes milestone 4 as it was built. Since milestone 5:
+> - **The manifest, not the directory, decides which tables are live.** A flush commits when its manifest edit is synced, not when a rename lands.
+> - **Tables are written straight to `{n}.sst`.** The `.sst.tmp` name and rename in §3.6 are gone: a half-written table is just an orphan the manifest doesn't list.
+> - **The skip invariant in §3.8 is replaced by the manifest's `log_number`:** logs below it are known to be in tables and aren't replayed at all.
+> - **The manifest restores the sequence counter** (§3.9). The footer's `max_seqno` stays as a cross-check.
+>
+> The notes in §3.6, §3.8, §3.9, §3.12, §5 and §7 say what each part became.
+
 ---
 
 ## 1. What it is
@@ -135,6 +143,8 @@ Three rules make this safe:
 
 The trigger is in `write`: **before logging the batch**, if the memtable is non-empty and at least `memtable_size`, flush first. If the flush fails, the batch was never logged or applied, and the caller gets the error. Any flush failure **poisons** the database, as a failed log write does (chapter 02), but reads keep working, because `imm` stays in the read state until a table replaces it.
 
+> **Changed in milestone 5:** step 3 now writes `{n}.sst` directly and syncs the directory; a manifest edit naming the table (synced) is the commit point between steps 3 and 4. Rule 2 above is the manifest's job now. Chapter 05 §3 walks through the new order.
+
 ### 3.7 What a crash does at each step
 
 | crash after… | on disk | next `open` |
@@ -163,6 +173,8 @@ So replay **skips every entry with seqno ≤ `table_max`**, the largest `max_seq
 
 So the newest table holds everything since the flush before it, that table everything before that, and so on down to seqno 1. Mutating the skip away fails both duplicate counts: `table_and_old_log_together_replay_same_state` and `crash_at_every_step_of_open`.
 
+> **Changed in milestone 5:** no skip is needed. Each flush records, in the same manifest edit as its table, `log_number`: the log it switched to. Open replays only logs numbered `≥ log_number`; older ones are leftovers it deletes unread. An entry at or below the manifest's `last_sequence` in a replayed log is now `Corruption`.
+
 ### 3.9 Why `max_seqno` lives in the footer
 
 Once flushes delete logs, it's normal to reopen a database whose logs are **all empty**. Where does the sequence counter restart? If it restarted at 0, the next write would get seqno 1, *older* than versions already in tables, and reads would return the stale table version.
@@ -170,6 +182,8 @@ Once flushes delete logs, it's normal to reopen a database whose logs are **all 
 Each table therefore records its highest seqno in the footer, and open sets `last_seqno = max(table_max, highest seqno replayed)`. The test `newest_version_wins_across_tables` reopens once with nothing written in between, exactly to hit this case.
 
 That reopen was added during this milestone. The test first reopened right after each write, so every open had something to replay, and the mutation "ignore `table_max`" slipped past it. Only the duplicate-count tests caught it.
+
+> **Changed in milestone 5:** the manifest records `last_sequence` with every edit, and that's what open uses now. The footer's `max_seqno` became a cross-check: a listed table holding a seqno past the manifest's `last_sequence` is `Corruption`.
 
 ### 3.10 The read path and the read state
 
@@ -196,6 +210,8 @@ Every flush adds a table, and nothing removes them yet. A lookup for a key that 
 Which tables are live? For now, **every `{n}.sst` in the directory**. That works because a flush adds exactly one file, and `rename` makes that atomic. Compaction will need to replace five tables with three as **one** atomic step, and a directory can't do that: there's no "rename five files at once". That's why milestone 5 introduces a **manifest**, a log of "these files are live" edits.
 
 ---
+
+> **Done in milestone 5:** see chapter 05.
 
 ## 4. How we know it works
 
@@ -242,7 +258,7 @@ Which tables are live? For now, **every `{n}.sst` in the directory**. That works
 - **One filter per data block** (LevelDB's original design). The filter block is split per 2 KiB of data. That gives smaller filter reads, but more bookkeeping and the same false-positive rate. With one in-memory filter per table, a negative answer costs no I/O at all.
 - **A counting bloom filter or a cuckoo filter**, which support deletion. We never delete from a table's key set; tables are immutable.
 - **Flush without `imm`** (hold every reader while the table is written). That's simpler, but reads would stall for the whole flush.
-- **Skipping the temp name** (write `{n}.sst` directly). A crash mid-write would leave a truncated `.sst` that `open` treats as live, and then fail on a bad footer.
+- **Skipping the temp name** (write `{n}.sst` directly). A crash mid-write would leave a truncated `.sst` that `open` treats as live, and then fail on a bad footer. *(Milestone 5 does exactly this, and it's safe there: once the manifest decides what's live, a truncated `.sst` is an orphan nobody opens.)*
 
 **Deviations from the original design**, each fixed by a later milestone:
 
@@ -283,7 +299,7 @@ Which tables are live? For now, **every `{n}.sst` in the directory**. That works
 
    The measured rates match the formula to within a few hundredths of a percent. A probe that the filter rejects costs about 80–130 ns. One that reads a block costs about 3.3 µs, 25–40 times more. Timings vary from run to run; the rates and block counts don't. Part 2 prints the directory as 20,000 writes flush a 64 KiB memtable 17 times: one log at a time, each table a new L0 file.
 2. **Put the filter on the wrong key.** In `builder.rs`, hash `key` (the encoded internal key) instead of `parsed.user_key`. Run `cargo test --lib sstable::` and explain why *present* keys now go missing.
-3. **Remove the sync nobody noticed.** Delete the `sync_dir` after the rename in `src/db/flush.rs`. Run `cargo test --test flush`. Then change `crash_at_every_step_of_flush` to use only `fs.crash()`, and run it again. Explain the difference.
+3. **The sync nobody noticed** *(milestone 4 code; the rename is gone since milestone 5)*. Check out commit `45e01c6` (the last milestone 4 commit) to try it as written: delete the `sync_dir` after the rename in `src/db/flush.rs`, run `cargo test --test flush`, then change `crash_at_every_step_of_flush` to use only `fs.crash()` and run it again. Explain the difference. Chapter 05's exercise 3 is the same lesson on today's code.
 4. **Break the read order.** In `read_view`, clone the state *before* loading `visible_seqno`. Can you make `reader_during_flushes` fail? (The race window is tiny. Think about why a test that passes is not proof here, and what the comment on `read_view` argues instead.)
 5. **Count L0.** Run part 2 of the experiment with a 4 KiB memtable. How many tables does it make, and how many filter probes does a `get` for the very first key now cost?
 
@@ -295,8 +311,8 @@ Which tables are live? For now, **every `{n}.sst` in the directory**. That works
 - Derive the best `k` for `b` bits per key. What false-positive rate do 10 bits per key give?
 - Why does the filter cover user keys and not internal keys?
 - Walk through the five steps of a flush. For each, what's on disk if the power fails right after it?
-- Why is a table written under a temporary name and renamed? Why sync the directory after the rename?
-- What is the replay skip invariant, and what would go wrong without it?
+- Why did milestone 4 write a table under a temporary name and rename it? Why sync the directory after the rename? (And why could milestone 5 drop the rename?)
+- What was the replay skip invariant, and what replaced it in milestone 5?
 - Why does each table's footer record `max_seqno`?
 - Why must a reader load `visible_seqno` before cloning the read state?
 - Why does `scan` drop tombstones only *after* merging the sources?
