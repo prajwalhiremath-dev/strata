@@ -161,13 +161,8 @@ fn stray_files_from_a_crashed_first_open_are_cleaned() {
     assert!(all(&db).is_empty());
     let left = names(&fs);
     assert!(!left.contains(&"CURRENT.tmp".to_string()), "{left:?}");
-    assert_eq!(
-        with_suffix(&fs, "")
-            .iter()
-            .filter(|n| n.starts_with("MANIFEST-"))
-            .count(),
-        1
-    );
+    let manifests = left.iter().filter(|n| n.starts_with("MANIFEST-")).count();
+    assert_eq!(manifests, 1, "{left:?}");
     assert!(
         number(&current_manifest(&fs)).unwrap() > 4,
         "no number reused"
