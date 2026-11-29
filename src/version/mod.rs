@@ -9,5 +9,8 @@
 //! Chapter 05 walks through every piece.
 
 mod edit;
+#[allow(dead_code)] // the Db opens and flushes through these from Task 5 on
+mod manifest;
 
 pub use edit::{FileMeta, NUM_LEVELS, VersionEdit};
+pub use manifest::read_manifest;

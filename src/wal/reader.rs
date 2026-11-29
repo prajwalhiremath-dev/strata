@@ -98,6 +98,29 @@ fn valid_record_after(buf: &[u8], offset: usize) -> bool {
     false
 }
 
+/// Does a valid record start (Full or First fragment, CRC intact) begin at
+/// **any** position after `offset`, in this block or a later one?
+///
+/// Stricter than [`valid_record_after`], and only sound for a file that is
+/// synced after every record, like the manifest. There a crash can tear
+/// only the *last* record, so any valid record after damage was written,
+/// and synced, later: the damage is real. (A log written with
+/// `SyncPolicy::Never` can't use this: a crash may tear an early record of
+/// one unsynced write and keep a later one.)
+pub(crate) fn record_start_anywhere_after(buf: &[u8], offset: usize) -> bool {
+    (offset + 1..buf.len()).any(|pos| {
+        let left_in_block = BLOCK_SIZE - pos % BLOCK_SIZE;
+        left_in_block >= HEADER_SIZE
+            && matches!(
+                parse_at(buf, pos),
+                Parse::Ok(Fragment {
+                    kind: RecordType::Full | RecordType::First,
+                    ..
+                })
+            )
+    })
+}
+
 /// Read every complete record from the start of `buf`, stopping at the first
 /// problem. Never panics, whatever `buf` contains.
 pub(crate) fn read_records(buf: &[u8]) -> (Vec<Vec<u8>>, WalEnd) {

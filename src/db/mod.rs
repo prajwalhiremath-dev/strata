@@ -30,7 +30,7 @@
 //! **Open path**: see [`recovery`]. Old logs are replayed, written to a table
 //! and deleted; the database then starts a fresh log.
 
-mod files;
+pub(crate) mod files;
 mod flush;
 mod recovery;
 

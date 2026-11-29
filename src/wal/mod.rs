@@ -8,7 +8,7 @@ pub(crate) mod format;
 mod reader;
 mod writer;
 
-pub(crate) use reader::{WalEnd, read_records};
+pub(crate) use reader::{WalEnd, read_records, record_start_anywhere_after};
 pub(crate) use writer::WalWriter;
 
 #[cfg(test)]

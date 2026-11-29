@@ -60,6 +60,7 @@ pub(crate) fn recover(fs: &dyn FileSystem, dir: &Path, options: &Options) -> Res
             // No directory sync needed: if the removal is lost in a crash,
             // the next open removes it again.
             FileKind::TempTable => fs.remove(&dir.join(&name))?,
+            FileKind::Manifest => {} // read from milestone 5's Task 5 on
         }
     }
     logs.sort();
