@@ -1,23 +1,28 @@
 //! What `open` does before the database accepts reads and writes.
 //!
-//! 1. Delete leftover `*.sst.tmp` files: tables a crash interrupted before
-//!    they were renamed, so nothing ever relied on them.
-//! 2. Open every `.sst` table and take `table_max`, the largest `max_seqno`.
-//! 3. Replay the logs in number order into a fresh memtable, **skipping every
-//!    entry with seqno <= `table_max`** (see [`replay`] for why that's safe).
-//! 4. If anything was replayed, write it to a new table.
-//! 5. Create a new, empty log and sync the directory.
-//! 6. Delete the old logs and sync the directory again.
+//! 1. Read `CURRENT`. Without one, this is a new database: write
+//!    `MANIFEST-000001` and point `CURRENT` at it **before** any log exists
+//!    (see [`bootstrap`]).
+//! 2. Replay the manifest's edits into a [`ManifestState`].
+//! 3. Open every table it lists.
+//! 4. Replay the logs numbered `>= log_number` into a fresh memtable. Logs
+//!    below `log_number` are fully in tables; they are leftovers.
+//! 5. If anything was replayed, write it to a new table.
+//! 6. Create a new, empty log.
+//! 7. Write a new manifest whose one edit is a snapshot of everything.
+//! 8. Point `CURRENT` at it. **This is the commit point.**
+//! 9. Delete obsolete files: old logs and manifests, unlisted tables.
 //!
-//! A crash at any step leaves the data intact: until step 4's table is
-//! durable the old logs are untouched, and after it the old logs only hold
-//! entries the skip in step 3 ignores.
+//! A crash before step 8 leaves the old `CURRENT`, which still names the old
+//! manifest and the old logs, untouched: the next open does the same work
+//! again, and the files steps 5–7 created are orphans it deletes. A crash
+//! after step 8 leaves only leftovers.
 
 use std::path::Path;
 use std::sync::Arc;
 
 use super::ReadState;
-use super::files::{FileKind, log_name, parse_file_name, table_name};
+use super::files::{FileKind, log_name, manifest_name, parse_file_name, table_name};
 use super::flush::write_table;
 use crate::batch::WriteBatch;
 use crate::fs::FileSystem;
@@ -25,6 +30,12 @@ use crate::key::{MAX_SEQNO, SeqNo};
 use crate::memtable::Memtable;
 use crate::options::Options;
 use crate::sstable::Table;
+use crate::version::VersionEdit;
+use crate::version::manifest::{
+    create_manifest, delete_obsolete_files, read_current, read_manifest, write_current,
+};
+use crate::version::set::{TableFile, Version, VersionSet};
+use crate::version::state::ManifestState;
 use crate::wal::{WalEnd, WalWriter, read_records};
 use crate::{Error, Result};
 
@@ -34,15 +45,24 @@ const MAX_FILE_NUMBER: u64 = 1 << 48;
 pub(crate) struct Recovered {
     pub(crate) state: ReadState,
     pub(crate) wal: WalWriter,
-    pub(crate) log_number: u64,
-    pub(crate) next_file_number: u64,
+    pub(crate) versions: VersionSet,
     pub(crate) last_seqno: SeqNo,
 }
 
 pub(crate) fn recover(fs: &dyn FileSystem, dir: &Path, options: &Options) -> Result<Recovered> {
+    let manifest_number = match read_current(fs, dir)? {
+        Some(n) => n,
+        None => bootstrap(fs, dir)?,
+    };
+    let mut state = ManifestState::default();
+    for edit in read_manifest(fs, &dir.join(manifest_name(manifest_number)))? {
+        state.apply(&edit)?;
+    }
+    state.check_complete()?;
+    let log_number = state.log_number.unwrap_or(0);
+    let last_sequence = state.last_sequence.unwrap_or(0);
+
     let mut logs = Vec::new();
-    let mut table_numbers = Vec::new();
-    let mut next_file_number = 1;
     for name in fs.list(dir)? {
         let Some((number, kind)) = parse_file_name(&name) else {
             continue;
@@ -53,78 +73,96 @@ pub(crate) fn recover(fs: &dyn FileSystem, dir: &Path, options: &Options) -> Res
         if number > MAX_FILE_NUMBER {
             return Err(Error::Corruption(format!("{name}: file number too large")));
         }
-        next_file_number = next_file_number.max(number + 1);
-        match kind {
-            FileKind::Log => logs.push((number, name)),
-            FileKind::Table => table_numbers.push(number),
-            // No directory sync needed: if the removal is lost in a crash,
-            // the next open removes it again.
-            FileKind::TempTable => fs.remove(&dir.join(&name))?,
-            FileKind::Manifest => {} // read from milestone 5's Task 5 on
+        if kind == FileKind::Log && number >= log_number {
+            logs.push((number, name));
         }
     }
     logs.sort();
-    table_numbers.sort_unstable_by(|a, b| b.cmp(a)); // newest first
 
-    let mut tables = Vec::with_capacity(table_numbers.len());
-    for number in table_numbers {
-        let file = fs.open_random(&dir.join(table_name(number)))?;
-        tables.push(Arc::new(Table::open(file)?));
+    let mut tables = Vec::new();
+    for (_, meta) in state.snapshot().new_files {
+        let file = fs.open_random(&dir.join(table_name(meta.number)))?;
+        tables.push(Arc::new(TableFile {
+            table: Table::open(file)?,
+            meta,
+        }));
     }
-    let table_max = tables.iter().map(|t| t.max_seqno()).max().unwrap_or(0);
 
     let mem = Memtable::new();
-    let replayed_max = replay(fs, dir, &logs, &mem, table_max, options)?;
-
-    if !mem.is_empty() {
-        let table = write_table(fs, dir, next_file_number, &mem, &options.table)?;
+    let replayed_max = replay(fs, dir, &logs, &mem, last_sequence, options)?;
+    let mut next_file_number = state.next_file_number.unwrap_or(1);
+    let mut take_number = || {
+        let n = next_file_number;
         next_file_number += 1;
-        tables.insert(0, table);
-    }
+        n
+    };
 
-    // The new log's *name* must be durable before any write is synced into
-    // it, or a crash could lose an acknowledged write along with the name.
-    let log_number = next_file_number;
-    next_file_number += 1;
-    let wal = WalWriter::new(fs.create(&dir.join(log_name(log_number)))?);
-    fs.sync_dir(dir)?;
-    for (_, name) in &logs {
-        fs.remove(&dir.join(name))?;
+    let mut flushed = VersionEdit::default();
+    if !mem.is_empty() {
+        let table = write_table(fs, dir, take_number(), &mem, &options.table)?;
+        flushed.new_files.push((0, table.meta.clone()));
+        tables.push(table);
     }
-    if !logs.is_empty() {
-        fs.sync_dir(dir)?;
-    }
+    let new_log = take_number();
+    let wal = WalWriter::new(fs.create(&dir.join(log_name(new_log)))?);
+    let new_manifest = take_number();
+    flushed.log_number = Some(new_log);
+    flushed.next_file_number = Some(next_file_number);
+    flushed.last_sequence = Some(last_sequence.max(replayed_max));
+    state.apply(&flushed)?;
+
+    // Its name, the new log's and the new table's become durable in
+    // `write_current`'s first directory sync, before `CURRENT` names them.
+    let manifest = create_manifest(fs, dir, new_manifest, &state.snapshot())?;
+    write_current(fs, dir, new_manifest)?;
+
+    let version = Version::default().apply(&state.snapshot(), &tables);
+    let last_seqno = state.last_sequence.unwrap_or(0);
+    let mut versions = VersionSet::new(state, version, manifest, new_manifest);
+    delete_obsolete_files(fs, dir, new_log, new_manifest, &versions.live_tables())?;
 
     Ok(Recovered {
         state: ReadState {
             mem: Arc::new(Memtable::new()),
             imm: None,
-            tables,
+            version: versions.current(),
         },
         wal,
-        log_number,
-        next_file_number,
-        last_seqno: table_max.max(replayed_max),
+        versions,
+        last_seqno,
     })
 }
 
-/// Replay `logs` (sorted by number) into `mem`, skipping entries already in a
-/// table; returns the highest sequence number replayed.
+/// Create a new database's first manifest and `CURRENT`, and nothing else:
+/// no log exists until `CURRENT` is durable. So a directory with a log but
+/// no `CURRENT` can only mean `CURRENT` was lost, never a crash during the
+/// very first open.
+fn bootstrap(fs: &dyn FileSystem, dir: &Path) -> Result<u64> {
+    let first = VersionEdit {
+        log_number: Some(0),
+        next_file_number: Some(2),
+        last_sequence: Some(0),
+        ..Default::default()
+    };
+    create_manifest(fs, dir, 1, &first)?;
+    write_current(fs, dir, 1)?;
+    Ok(1)
+}
+
+/// Replay `logs` (sorted by number) into `mem`; returns the highest sequence
+/// number replayed.
 ///
-/// **Why skipping seqno <= `table_max` is safe:** every seqno <= `table_max`
-/// is in some table. A flush always writes the *whole* memtable, and a
-/// memtable holds every seqno since the previous flush, because rotation
-/// happens only under the writer lock, between batches. So the table with
-/// `max_seqno == table_max` holds everything since the flush before it, that
-/// one everything before, and so on down to seqno 1. Without the skip, a
-/// crash after a table became durable but before its log was deleted would
-/// copy the same entries into a second table.
+/// Every log here is numbered `>= log_number`, so none of its entries can be
+/// in a table yet: each flush records `last_sequence` (everything in its
+/// table and before) together with the number of the log it switched to, and
+/// later writes go into that log with higher seqnos. An entry at or below
+/// `last_sequence` would mean the manifest and the logs disagree.
 fn replay(
     fs: &dyn FileSystem,
     dir: &Path,
     logs: &[(u64, String)],
     mem: &Memtable,
-    table_max: SeqNo,
+    last_sequence: SeqNo,
     options: &Options,
 ) -> Result<SeqNo> {
     let mut max_seqno = 0;
@@ -143,11 +181,14 @@ fn replay(
                     "{name}: batch with out-of-range sequence number {first}"
                 )));
             }
+            if first <= last_sequence {
+                return Err(Error::Corruption(format!(
+                    "{name}: log entry {first} already covered by the manifest \
+                     (last sequence {last_sequence})"
+                )));
+            }
             for (i, op) in batch.ops.iter().enumerate() {
                 let seqno = first + i as u64;
-                if seqno <= table_max {
-                    continue; // already in a table
-                }
                 super::apply(mem, seqno, op);
                 max_seqno = max_seqno.max(seqno);
             }

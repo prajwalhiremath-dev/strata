@@ -121,7 +121,6 @@ pub(crate) fn delete_obsolete_files(
             Some((n, FileKind::Log)) => n < log_number,
             Some((n, FileKind::Manifest)) => n != manifest_number,
             Some((n, FileKind::Table)) => !live_tables.contains(&n),
-            Some((_, FileKind::TempTable)) => true,
             None => name == CURRENT_TMP,
         };
         if obsolete {

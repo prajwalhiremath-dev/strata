@@ -4,13 +4,15 @@
 //!
 //! - `mem`: the memtable new writes go into;
 //! - `imm`: a full memtable being written to disk (only during a flush);
-//! - `tables`: L0 tables on disk, newest first. Tables may overlap in key
-//!   range, so a read checks each in turn (compaction, milestone 7, fixes
-//!   that).
+//! - `version`: the live tables per level, as the manifest records them. L0
+//!   tables may overlap in key range, so a read checks each, newest first
+//!   (compaction, milestone 7, fixes that).
 //!
 //! These three form one [`ReadState`], swapped as a whole behind an
 //! `RwLock<Arc<_>>`. A reader clones the `Arc` and searches without holding
-//! any lock; a flush builds a new `ReadState` and swaps it in.
+//! any lock; a flush builds a new `ReadState` and swaps it in. Holding the
+//! read state holds its `Version`, which keeps its tables from being
+//! deleted (see [`crate::version`]).
 //!
 //! **Write path** (under the writer mutex), in this exact order:
 //!
@@ -27,8 +29,9 @@
 //! a partial record, and a later write appended after it would be lost on
 //! recovery, so further writes are refused (chapter 02).
 //!
-//! **Open path**: see [`recovery`]. Old logs are replayed, written to a table
-//! and deleted; the database then starts a fresh log.
+//! **Open path**: see [`recovery`]. The manifest says which tables are live
+//! and which logs still need replaying; the replay is written to a table,
+//! a new manifest is written, and `CURRENT` is pointed at it.
 
 pub(crate) mod files;
 mod flush;
@@ -47,7 +50,8 @@ use crate::fs::{FileLock, FileSystem, OsFs, SimFs};
 use crate::key::{MAX_SEQNO, SeqNo, ValueKind};
 use crate::memtable::{Lookup, Memtable};
 use crate::options::{Options, SyncPolicy};
-use crate::sstable::Table;
+use crate::version::NUM_LEVELS;
+use crate::version::set::{Version, VersionSet};
 use crate::wal::WalWriter;
 use crate::{Error, Result};
 
@@ -69,8 +73,7 @@ pub struct Db {
 pub(crate) struct ReadState {
     pub(crate) mem: Arc<Memtable>,
     pub(crate) imm: Option<Arc<Memtable>>,
-    /// Newest first.
-    pub(crate) tables: Vec<Arc<Table>>,
+    pub(crate) version: Arc<Version>,
 }
 
 struct DbInner {
@@ -91,10 +94,8 @@ struct Writer {
     /// Last *assigned* sequence number.
     last_seqno: SeqNo,
     wal: WalWriter,
-    /// The current log's file number (deleted after the next flush).
-    log_number: u64,
-    /// Next unused file number, shared by logs and tables.
-    next_file_number: u64,
+    /// The live files, the manifest, and the file-number counter.
+    versions: VersionSet,
     writes_since_sync: u32,
     /// Set after a failed log append/sync; further writes are refused.
     poisoned: Option<String>,
@@ -141,8 +142,7 @@ impl Db {
                 writer: Mutex::new(Writer {
                     last_seqno: r.last_seqno,
                     wal: r.wal,
-                    log_number: r.log_number,
-                    next_file_number: r.next_file_number,
+                    versions: r.versions,
                     writes_since_sync: 0,
                     poisoned: None,
                     lock: Some(lock),
@@ -239,8 +239,8 @@ impl Db {
                 Lookup::NotFound => {}
             }
         }
-        for table in &state.tables {
-            match table.get(key, snapshot)? {
+        for t in (0..NUM_LEVELS).flat_map(|l| state.version.files(l)) {
+            match t.table.get(key, snapshot)? {
                 Lookup::Found(v) => return Ok(Some(v)),
                 Lookup::Deleted => return Ok(None),
                 Lookup::NotFound => {}
@@ -270,8 +270,8 @@ impl Db {
         if let Some(imm) = &state.imm {
             take(imm.scan(start, end, snapshot));
         }
-        for table in &state.tables {
-            take(table.scan(start, end, snapshot)?);
+        for t in (0..NUM_LEVELS).flat_map(|l| state.version.files(l)) {
+            take(t.table.scan(start, end, snapshot)?);
         }
         Ok(merged
             .into_iter()
@@ -286,8 +286,8 @@ impl Db {
     /// publish `s`, and we would then read with snapshot `s` from the old
     /// state, which doesn't contain it. The other way round is safe: entries
     /// only move from newer to older sources, and every state keeps `imm`
-    /// until its table is in `tables`, so anything at or below the snapshot
-    /// is in the state we take.
+    /// until its table is in the version, so anything at or below the
+    /// snapshot is in the state we take.
     fn read_view(&self) -> (SeqNo, Arc<ReadState>) {
         let snapshot = self.inner.visible_seqno.load(Ordering::Acquire);
         let state = self.inner.state.read().clone();
@@ -366,28 +366,36 @@ pub(crate) fn apply(memtable: &Memtable, seqno: SeqNo, op: &BatchOp) {
 
 #[cfg(test)]
 mod tests {
-    use super::files::log_name;
     use super::*;
 
     /// A record whose checksum is valid but whose sequence numbers are out of
-    /// range must be reported as corruption, not overflow / panic.
+    /// range must be reported as corruption, not overflow / panic. Planted in
+    /// the live log of a real database, so that it's the replay that fails,
+    /// not a missing `CURRENT`.
     #[test]
     fn replay_rejects_out_of_range_seqno() {
         let fs = SimFs::new();
         let dir = Path::new("/db");
-        fs.create_dir_all(dir).unwrap();
-        let mut wal = WalWriter::new(fs.create(&dir.join(log_name(1))).unwrap());
+        let db = Db::open_with_fs(dir, Options::default(), Arc::new(fs.clone())).unwrap();
+        db.close().unwrap();
+        drop(db);
+        let log = fs
+            .list(dir)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ends_with(".log"))
+            .unwrap();
+        let mut wal = WalWriter::new(fs.create(&dir.join(&log)).unwrap());
         let mut batch = WriteBatch::new();
         batch.put(b"a", b"1").put(b"b", b"2");
         wal.add_record(&batch.encode(u64::MAX - 1)).unwrap();
         wal.sync().unwrap();
-        fs.sync_dir(dir).unwrap();
 
         let result = Db::open_with_fs(dir, Options::default(), Arc::new(fs.clone()));
+        let err = result.err().expect("open must fail");
         assert!(
-            matches!(result, Err(Error::Corruption(_))),
-            "{:?}",
-            result.err()
+            matches!(&err, Error::Corruption(m) if m.contains("out-of-range")),
+            "{err:?}"
         );
     }
 }

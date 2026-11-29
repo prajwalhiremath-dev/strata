@@ -15,7 +15,7 @@ use std::sync::{Arc, Weak};
 use super::state::ManifestState;
 use super::{FileMeta, NUM_LEVELS, VersionEdit};
 use crate::Result;
-use crate::key::{SeqNo, compare_encoded};
+use crate::key::compare_encoded;
 use crate::sstable::Table;
 use crate::wal::WalWriter;
 
@@ -112,10 +112,6 @@ impl VersionSet {
         let n = *next;
         *next += 1;
         n
-    }
-
-    pub(crate) fn last_sequence(&self) -> SeqNo {
-        self.state.last_sequence.unwrap_or(0)
     }
 
     pub(crate) fn log_number(&self) -> u64 {

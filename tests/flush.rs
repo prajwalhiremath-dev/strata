@@ -1,8 +1,9 @@
-//! Flushing to L0 tables and recovering from them (milestone 4).
+//! Flushing to L0 tables and recovering from them (milestones 4 and 5).
 //!
-//! These tests use the public API on `SimFs` and open the `.sst` files
-//! directly with `strata::sstable::Table` to check what's on disk, for
-//! example that no entry was written to two tables.
+//! These tests use the public API on `SimFs`, and inspect what's on disk
+//! directly: `.sst` files through `strata::sstable::Table` (for example, that
+//! no entry was written to two tables), and the manifest through
+//! `strata::version::read_manifest`.
 
 use std::ops::Bound::Unbounded;
 use std::path::Path;
@@ -10,6 +11,7 @@ use std::sync::Arc;
 
 use strata::fs::{FileSystem, SimFs};
 use strata::sstable::Table;
+use strata::version::{VersionEdit, read_manifest};
 use strata::{Db, Error, Options, SyncPolicy, WriteBatch};
 
 const DIR: &str = "/db";
@@ -135,72 +137,6 @@ fn newest_version_wins_across_tables() {
     assert_eq!(all(&db), vec![(b"k".to_vec(), b"3".to_vec())]);
 }
 
-#[test]
-fn leftover_temp_table_is_removed() {
-    let fs = SimFs::new();
-    fs.create_dir_all(Path::new(DIR)).unwrap();
-    let tmp = Path::new(DIR).join("000099.sst.tmp");
-    let mut f = fs.create(&tmp).unwrap();
-    f.append(b"half a table").unwrap();
-    f.sync().unwrap();
-    fs.sync_dir(Path::new(DIR)).unwrap();
-
-    let db = open(&fs).unwrap();
-    assert!(files(&fs, ".tmp").is_empty(), "the leftover is gone");
-    let logs = files(&fs, ".log");
-    assert!(number(&logs[0]) > 99, "new files never reuse its number");
-    db.put(b"k", b"v").unwrap();
-    let db = reopen(&fs, db);
-    assert!(files(&fs, ".sst").iter().all(|n| number(n) > 99));
-    assert_eq!(db.get(b"k").unwrap(), Some(b"v".to_vec()));
-}
-
-#[test]
-fn version_1_table_is_rejected() {
-    // A milestone 3 table: an empty index block, its CRC, and a 48-byte
-    // version 1 footer.
-    let mut file = vec![0, 0, 0, 0, 1, 0, 0, 0];
-    let crc = crc32(&file);
-    file.extend_from_slice(&crc.to_le_bytes());
-    let mut footer = Vec::new();
-    footer.extend_from_slice(&0u64.to_le_bytes()); // index offset
-    footer.extend_from_slice(&8u64.to_le_bytes()); // index size
-    footer.extend_from_slice(&[0; 16]); // filter handle
-    footer.extend_from_slice(&1u32.to_le_bytes()); // version 1
-    let crc = crc32(&footer);
-    footer.extend_from_slice(&crc.to_le_bytes());
-    footer.extend_from_slice(b"strataT1");
-    file.extend_from_slice(&footer);
-
-    let fs = SimFs::new();
-    fs.create_dir_all(Path::new(DIR)).unwrap();
-    let mut f = fs.create(&Path::new(DIR).join("000001.sst")).unwrap();
-    f.append(&file).unwrap();
-    f.sync().unwrap();
-    fs.sync_dir(Path::new(DIR)).unwrap();
-
-    match open(&fs) {
-        Err(Error::Corruption(msg)) => assert!(msg.contains("version 1"), "{msg}"),
-        other => panic!("expected Corruption, got {:?}", other.err()),
-    }
-}
-
-/// CRC-32 (IEEE), bitwise: small enough to not need the crate in tests.
-fn crc32(data: &[u8]) -> u32 {
-    let mut crc = !0u32;
-    for &b in data {
-        crc ^= u32::from(b);
-        for _ in 0..8 {
-            crc = if crc & 1 != 0 {
-                (crc >> 1) ^ 0xEDB8_8320
-            } else {
-                crc >> 1
-            };
-        }
-    }
-    !crc
-}
-
 /// 100 batches of two keys, plus one delete: 201 entries.
 fn write_known_data(db: &Db) {
     for i in 0..100 {
@@ -275,8 +211,10 @@ fn reordered_crash_at_every_step_of_open() {
     }
 }
 
+/// The manifest's `log_number` says which logs are already in tables. A log
+/// below it is a leftover: ignored, and deleted.
 #[test]
-fn table_and_old_log_together_replay_same_state() {
+fn stale_log_below_log_number_is_ignored() {
     let fs = SimFs::new();
     let db = open(&fs).unwrap();
     write_known_data(&db);
@@ -293,12 +231,16 @@ fn table_and_old_log_together_replay_same_state() {
     assert!(!files(&fs, ".log").contains(&old));
     assert_eq!(table_entries(&fs), KNOWN_ENTRIES);
 
-    // As if the crash came after the table was durable but before the old
-    // log was removed: both exist. Every entry in the log is already in the
-    // table, so replay must skip all of it.
+    // As if the crash came after the manifest recorded the table but before
+    // the old log was removed: both exist. The log is numbered below the
+    // manifest's log_number, so replay must not look at it.
     fs.copy_file(Path::new("/saved/old.log"), &Path::new(DIR).join(&old));
     let db = open(&fs).unwrap();
     assert_eq!(all(&db), expected);
+    assert!(
+        !files(&fs, ".log").contains(&old),
+        "the leftover is deleted"
+    );
     assert_eq!(files(&fs, ".sst").len(), 1, "nothing new to flush");
     assert_eq!(table_entries(&fs), KNOWN_ENTRIES, "no duplicates");
 }
@@ -454,16 +396,15 @@ fn write_that_triggers_failed_flush_is_not_applied() {
     assert!(db.put(b"trigger", b"x").is_err());
     assert_eq!(db.get(b"trigger").unwrap(), None);
     assert_eq!(all(&db), expected);
-    assert_eq!(
-        files(&fs, ".sst").len(),
-        1,
-        "the failed flush published nothing"
-    );
     fs.crash();
     drop(db);
     let db = open(&fs).unwrap();
     assert_eq!(db.get(b"trigger").unwrap(), None, "never logged");
     assert_eq!(all(&db), expected);
+    // Every table on disk is one the manifest lists: the failed flush's
+    // half-written table (if its name survived the crash) was an orphan.
+    let listed = current_edits(&fs)[0].new_files.len();
+    assert_eq!(files(&fs, ".sst").len(), listed);
 }
 
 #[test]
@@ -509,4 +450,82 @@ fn huge_file_number_is_corruption_not_overflow() {
         assert!(matches!(open(&fs), Err(Error::Corruption(_))), "{n}");
         fs.remove(&name).unwrap();
     }
+}
+
+// ---- The manifest (milestone 5) ----
+
+fn manifests(fs: &SimFs) -> Vec<String> {
+    fs.list(Path::new(DIR))
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.starts_with("MANIFEST-"))
+        .collect()
+}
+
+/// Every edit in the manifest `CURRENT` names.
+fn current_edits(fs: &SimFs) -> Vec<VersionEdit> {
+    let current = fs.read(&Path::new(DIR).join("CURRENT")).unwrap();
+    let name = String::from_utf8(current).unwrap();
+    let name = name.strip_suffix('\n').unwrap();
+    read_manifest(fs, &Path::new(DIR).join(name)).unwrap()
+}
+
+#[test]
+fn fresh_database_layout() {
+    let fs = SimFs::new();
+    let _db = open(&fs).unwrap();
+    // SimFs keeps locks in memory, so there is no LOCK file here.
+    let names = fs.list(Path::new(DIR)).unwrap();
+    assert_eq!(names.len(), 3, "{names:?}");
+    assert!(names.contains(&"CURRENT".to_string()));
+    let manifest = &manifests(&fs)[0];
+    assert_eq!(
+        fs.read(&Path::new(DIR).join("CURRENT")).unwrap(),
+        format!("{manifest}\n").into_bytes()
+    );
+    assert_eq!(files(&fs, ".log").len(), 1);
+}
+
+#[test]
+fn flush_is_recorded_in_the_manifest() {
+    let fs = SimFs::new();
+    let db = open(&fs).unwrap();
+    db.put(b"k", b"v").unwrap();
+    db.flush().unwrap();
+    let last = current_edits(&fs).pop().unwrap();
+    let tables = files(&fs, ".sst");
+    assert_eq!(tables.len(), 1);
+    assert_eq!(last.new_files.len(), 1);
+    let (level, meta) = &last.new_files[0];
+    assert_eq!((*level, meta.number), (0, number(&tables[0])));
+    assert_eq!(
+        meta.file_size,
+        fs.file_len(&Path::new(DIR).join(&tables[0])).unwrap() as u64
+    );
+    let log = &files(&fs, ".log")[0];
+    assert_eq!(last.log_number, Some(number(log)), "the live log");
+    assert_eq!(last.last_sequence, Some(1));
+}
+
+#[test]
+fn manifest_rotates_at_open() {
+    let fs = SimFs::new();
+    let mut db = open(&fs).unwrap();
+    let first = manifests(&fs)[0].clone();
+    for i in 0..5 {
+        db.put(&key(i), b"v").unwrap();
+        db = reopen(&fs, db);
+    }
+    let now = manifests(&fs);
+    assert_eq!(now.len(), 1, "old manifests are deleted");
+    assert!(now[0] > first, "{} then {}", first, now[0]);
+    // A new manifest starts with a snapshot of every live table.
+    let edits = current_edits(&fs);
+    assert_eq!(edits.len(), 1);
+    let mut listed: Vec<u64> = edits[0].new_files.iter().map(|(_, m)| m.number).collect();
+    listed.sort();
+    let mut on_disk: Vec<u64> = files(&fs, ".sst").iter().map(|n| number(n)).collect();
+    on_disk.sort();
+    assert_eq!(listed, on_disk);
+    assert_eq!(listed.len(), 5);
 }
