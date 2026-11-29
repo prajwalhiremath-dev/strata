@@ -25,6 +25,7 @@ pub mod key;
 mod memtable;
 mod options;
 pub mod sstable;
+pub mod version;
 mod wal;
 
 pub use batch::{MAX_VALUE_LEN, WriteBatch};
