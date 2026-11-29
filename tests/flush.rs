@@ -173,6 +173,7 @@ fn crash_at_every_step_of_open() {
         fs.crash();
         let db = open(&fs).unwrap();
         assert_eq!(all(&db), expected, "after dying at step {n} of open");
+        assert_clean_layout(&fs, &format!("open step {n}"));
         assert!(
             table_entries(&fs) <= KNOWN_ENTRIES,
             "step {n}: {} entries on disk, so some were flushed twice",
@@ -203,6 +204,7 @@ fn reordered_crash_at_every_step_of_open() {
             fs.crash_reordered(seed);
             let db = open(&fs).unwrap();
             assert_eq!(all(&db), expected, "step {n}, seed {seed}");
+            assert_clean_layout(&fs, &format!("open step {n}, seed {seed}"));
             assert!(table_entries(&fs) <= KNOWN_ENTRIES, "step {n}, seed {seed}");
         }
         if finished {
@@ -346,6 +348,7 @@ fn crash_at_every_step_of_flush() {
             drop(db);
             let db = open(&fs).unwrap();
             assert_eq!(all(&db), expected, "after dying at step {n} of flush");
+            assert_clean_layout(&fs, &format!("flush step {n}"));
             assert!(
                 table_entries(&fs) <= 50,
                 "step {n}: {} entries on disk",
@@ -440,14 +443,19 @@ fn reader_during_flushes() {
 
 #[test]
 fn huge_file_number_is_corruption_not_overflow() {
+    // A real database first: with no CURRENT, "CURRENT is missing" would
+    // fail the open before the number check is ever reached.
     let fs = SimFs::new();
-    fs.create_dir_all(Path::new(DIR)).unwrap();
+    reopen(&fs, open(&fs).unwrap());
     for n in [u64::MAX, u64::MAX - 1, (1 << 48) + 1] {
         let name = Path::new(DIR).join(format!("{n}.log"));
         let mut f = fs.create(&name).unwrap();
         f.sync().unwrap();
         fs.sync_dir(Path::new(DIR)).unwrap();
-        assert!(matches!(open(&fs), Err(Error::Corruption(_))), "{n}");
+        match open(&fs) {
+            Err(Error::Corruption(m)) => assert!(m.contains("too large"), "{n}: {m}"),
+            other => panic!("{n}: expected Corruption, got {:?}", other.err()),
+        }
         fs.remove(&name).unwrap();
     }
 }
@@ -528,4 +536,33 @@ fn manifest_rotates_at_open() {
     on_disk.sort();
     assert_eq!(listed, on_disk);
     assert_eq!(listed.len(), 5);
+}
+
+/// After an open: the directory holds exactly `CURRENT`, the manifest it
+/// names, one log, and the tables that manifest lists. Nothing orphaned,
+/// nothing left over.
+fn assert_clean_layout(fs: &SimFs, context: &str) {
+    let listed: Vec<String> = current_edits(fs)[0]
+        .new_files
+        .iter()
+        .map(|(_, m)| format!("{:06}.sst", m.number))
+        .collect();
+    let mut on_disk = files(fs, ".sst");
+    let mut listed_sorted = listed.clone();
+    on_disk.sort();
+    listed_sorted.sort();
+    assert_eq!(on_disk, listed_sorted, "{context}: tables");
+    assert_eq!(files(fs, ".log").len(), 1, "{context}: logs");
+    assert_eq!(manifests(fs).len(), 1, "{context}: manifests");
+    let others: Vec<String> = fs
+        .list(Path::new(DIR))
+        .unwrap()
+        .into_iter()
+        .filter(|n| !n.ends_with(".sst") && !n.ends_with(".log") && !n.starts_with("MANIFEST-"))
+        .collect();
+    assert_eq!(
+        others,
+        vec!["CURRENT".to_string()],
+        "{context}: other files"
+    );
 }

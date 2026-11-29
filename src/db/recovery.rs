@@ -18,6 +18,7 @@
 //! again, and the files steps 5–7 created are orphans it deletes. A crash
 //! after step 8 leaves only leftovers.
 
+use std::collections::BTreeSet;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -30,12 +31,12 @@ use crate::key::{MAX_SEQNO, SeqNo};
 use crate::memtable::Memtable;
 use crate::options::Options;
 use crate::sstable::Table;
-use crate::version::VersionEdit;
 use crate::version::manifest::{
     create_manifest, delete_obsolete_files, read_current, read_manifest, write_current,
 };
 use crate::version::set::{TableFile, Version, VersionSet};
 use crate::version::state::ManifestState;
+use crate::version::{FileMeta, VersionEdit};
 use crate::wal::{WalEnd, WalWriter, read_records};
 use crate::{Error, Result};
 
@@ -52,19 +53,47 @@ pub(crate) struct Recovered {
 pub(crate) fn recover(fs: &dyn FileSystem, dir: &Path, options: &Options) -> Result<Recovered> {
     let manifest_number = match read_current(fs, dir)? {
         Some(n) => n,
-        None => bootstrap(fs, dir)?,
+        None => {
+            // No CURRENT is only a new database if nothing was ever written:
+            // a log or table without CURRENT means CURRENT was lost (or the
+            // directory is from milestone 4), and starting over would
+            // silently discard that data.
+            let has_data = fs.list(dir)?.iter().any(|name| {
+                matches!(
+                    parse_file_name(name),
+                    Some((_, FileKind::Log | FileKind::Table))
+                )
+            });
+            if has_data {
+                return Err(Error::Corruption(
+                    "CURRENT is missing, but the directory holds logs or tables".into(),
+                ));
+            }
+            bootstrap(fs, dir)?
+        }
     };
+    let names: BTreeSet<String> = fs.list(dir)?.into_iter().collect();
+    let manifest = manifest_name(manifest_number);
+    if !names.contains(&manifest) {
+        return Err(Error::Corruption(format!(
+            "CURRENT names {manifest}, which doesn't exist"
+        )));
+    }
     let mut state = ManifestState::default();
-    for edit in read_manifest(fs, &dir.join(manifest_name(manifest_number)))? {
+    for edit in read_manifest(fs, &dir.join(&manifest))? {
         state.apply(&edit)?;
     }
     state.check_complete()?;
     let log_number = state.log_number.unwrap_or(0);
     let last_sequence = state.last_sequence.unwrap_or(0);
 
+    // The next number is above everything in the directory, not just above
+    // the manifest's counter: an open that crashed before its commit point
+    // leaves orphans numbered past that counter.
+    let mut next_file_number = state.next_file_number.unwrap_or(1);
     let mut logs = Vec::new();
-    for name in fs.list(dir)? {
-        let Some((number, kind)) = parse_file_name(&name) else {
+    for name in &names {
+        let Some((number, kind)) = parse_file_name(name) else {
             continue;
         };
         // A flush a microsecond for a century uses about 2^42 numbers, so
@@ -73,24 +102,31 @@ pub(crate) fn recover(fs: &dyn FileSystem, dir: &Path, options: &Options) -> Res
         if number > MAX_FILE_NUMBER {
             return Err(Error::Corruption(format!("{name}: file number too large")));
         }
+        next_file_number = next_file_number.max(number + 1);
         if kind == FileKind::Log && number >= log_number {
-            logs.push((number, name));
+            logs.push((number, name.clone()));
         }
     }
     logs.sort();
+    // The log the manifest calls current always exists: every edit naming
+    // it is synced after the log's name is durable, and it's deleted only
+    // once a later edit names a newer one. If it's gone, the manifest lost
+    // an edit, most likely a damaged last record that looked like a torn
+    // write, and the data that edit made live would be silently dropped.
+    if log_number > 0 && !names.contains(&log_name(log_number)) {
+        return Err(Error::Corruption(format!(
+            "{}: the log the manifest names as current is missing (a lost manifest edit?)",
+            log_name(log_number)
+        )));
+    }
 
     let mut tables = Vec::new();
     for (_, meta) in state.snapshot().new_files {
-        let file = fs.open_random(&dir.join(table_name(meta.number)))?;
-        tables.push(Arc::new(TableFile {
-            table: Table::open(file)?,
-            meta,
-        }));
+        tables.push(open_listed_table(fs, dir, &names, meta, last_sequence)?);
     }
 
     let mem = Memtable::new();
     let replayed_max = replay(fs, dir, &logs, &mem, last_sequence, options)?;
-    let mut next_file_number = state.next_file_number.unwrap_or(1);
     let mut take_number = || {
         let n = next_file_number;
         next_file_number += 1;
@@ -131,6 +167,40 @@ pub(crate) fn recover(fs: &dyn FileSystem, dir: &Path, options: &Options) -> Res
         versions,
         last_seqno,
     })
+}
+
+/// Open a table the manifest lists, checking it's the file the manifest
+/// means: present, the recorded size, and no entry newer than the manifest's
+/// last sequence number.
+fn open_listed_table(
+    fs: &dyn FileSystem,
+    dir: &Path,
+    names: &BTreeSet<String>,
+    meta: FileMeta,
+    last_sequence: SeqNo,
+) -> Result<Arc<TableFile>> {
+    let name = table_name(meta.number);
+    if !names.contains(&name) {
+        return Err(Error::Corruption(format!(
+            "{name}: listed in the manifest but missing"
+        )));
+    }
+    let file = fs.open_random(&dir.join(&name))?;
+    let size = file.size()?;
+    if size != meta.file_size {
+        return Err(Error::Corruption(format!(
+            "{name}: size {size} bytes, but the manifest says {}",
+            meta.file_size
+        )));
+    }
+    let table = Table::open(file)?;
+    if table.max_seqno() > last_sequence {
+        return Err(Error::Corruption(format!(
+            "{name}: holds seqno {} past the manifest's last sequence {last_sequence}",
+            table.max_seqno()
+        )));
+    }
+    Ok(Arc::new(TableFile { table, meta }))
 }
 
 /// Create a new database's first manifest and `CURRENT`, and nothing else:
