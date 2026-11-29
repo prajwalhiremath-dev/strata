@@ -287,3 +287,39 @@ fn crash_at_every_step_of_first_open() {
         }
     }
 }
+
+/// A listed table holding an entry newer than the manifest's last sequence
+/// isn't the table the manifest means.
+#[test]
+fn listed_table_newer_than_manifest_is_corruption() {
+    let fs = SimFs::new();
+    // /db: k=v at seqno 1, flushed. The manifest's last sequence is 1.
+    let db = open(&fs).unwrap();
+    db.put(b"k", b"v").unwrap();
+    db.flush().unwrap();
+    close(db);
+    // /other: the same k=v, but at seqno 2, in its own table.
+    let other = Db::open_with_fs("/other", Options::default(), Arc::new(fs.clone())).unwrap();
+    other.put(b"k", b"v").unwrap();
+    other.flush().unwrap();
+    other.put(b"k", b"v").unwrap();
+    other.flush().unwrap();
+    other.close().unwrap();
+    let newest = fs
+        .list(Path::new("/other"))
+        .unwrap()
+        .into_iter()
+        .filter(|n| n.ends_with(".sst"))
+        .max()
+        .unwrap();
+    let src = Path::new("/other").join(newest);
+    let ours = path(&with_suffix(&fs, ".sst")[0]);
+    assert_eq!(
+        fs.file_len(&src),
+        fs.file_len(&ours),
+        "same size, so only max_seqno differs"
+    );
+    fs.copy_file(&src, &ours);
+    let msg = corruption_message(open(&fs));
+    assert!(msg.contains("last sequence"), "{msg}");
+}

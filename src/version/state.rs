@@ -8,7 +8,8 @@
 use std::collections::BTreeMap;
 
 use super::{FileMeta, NUM_LEVELS, VersionEdit};
-use crate::key::SeqNo;
+use crate::db::files::MAX_FILE_NUMBER;
+use crate::key::{MAX_SEQNO, SeqNo};
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -57,13 +58,22 @@ impl ManifestState {
 
     /// The checks that only make sense after the last edit.
     pub(crate) fn check_complete(&self) -> Result<()> {
-        let (Some(log), Some(next), Some(_)) =
+        let (Some(log), Some(next), Some(last)) =
             (self.log_number, self.next_file_number, self.last_sequence)
         else {
             return Err(corrupt(
                 "log_number, next_file_number or last_sequence never set".into(),
             ));
         };
+        // A valid CRC only proves the bytes are what was written. These
+        // bounds keep a hostile or buggy manifest from handing the engine a
+        // snapshot no internal key can hold, or a counter that overflows.
+        if last > MAX_SEQNO {
+            return Err(corrupt(format!("last_sequence {last} exceeds 56 bits")));
+        }
+        if next > MAX_FILE_NUMBER {
+            return Err(corrupt(format!("next_file_number {next} is too large")));
+        }
         if log >= next {
             return Err(corrupt(format!(
                 "log_number {log} >= next_file_number {next}"
@@ -195,6 +205,32 @@ mod tests {
         let mut s = ManifestState::default();
         s.apply(&counters(10, 10)).unwrap();
         assert!(is_corrupt(s.check_complete()), "log_number >= next");
+    }
+
+    #[test]
+    fn counters_must_be_in_range() {
+        let mut s = ManifestState::default();
+        s.apply(&VersionEdit {
+            last_sequence: Some(MAX_SEQNO + 1),
+            ..counters(1, 10)
+        })
+        .unwrap();
+        assert!(is_corrupt(s.check_complete()), "last_sequence past 56 bits");
+
+        let mut s = ManifestState::default();
+        s.apply(&counters(1, MAX_FILE_NUMBER + 1)).unwrap();
+        assert!(
+            is_corrupt(s.check_complete()),
+            "next_file_number past the cap"
+        );
+
+        let mut s = ManifestState::default();
+        s.apply(&VersionEdit {
+            last_sequence: Some(MAX_SEQNO),
+            ..counters(1, MAX_FILE_NUMBER)
+        })
+        .unwrap();
+        s.check_complete().unwrap();
     }
 
     #[test]

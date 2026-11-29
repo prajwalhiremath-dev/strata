@@ -19,6 +19,11 @@ pub(crate) enum FileKind {
     Manifest,
 }
 
+/// Largest file number strata accepts. A flush a microsecond for a century
+/// uses about 2^42 numbers, so anything larger wasn't written by strata,
+/// and the cap leaves room for `+ 1` everywhere without overflow checks.
+pub(crate) const MAX_FILE_NUMBER: u64 = 1 << 48;
+
 pub(crate) const CURRENT: &str = "CURRENT";
 pub(crate) const CURRENT_TMP: &str = "CURRENT.tmp";
 const MANIFEST_PREFIX: &str = "MANIFEST-";

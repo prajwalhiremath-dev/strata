@@ -280,6 +280,9 @@ mod tests {
                 let fs = new_fs();
                 create_manifest(&fs, dir(), 1, &edit(1)).unwrap();
                 write_current(&fs, dir(), 1).unwrap();
+                // The starting point is fully durable on its own, so only the
+                // replacement below is under test.
+                fs.sync_dir(dir()).unwrap();
 
                 fs.kill_after(n);
                 finished = create_manifest(&fs, dir(), 2, &edit(2))

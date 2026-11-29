@@ -368,6 +368,38 @@ pub(crate) fn apply(memtable: &Memtable, seqno: SeqNo, op: &BatchOp) {
 mod tests {
     use super::*;
 
+    /// A log entry the manifest says is already in a table (seqno at or
+    /// below its last sequence) means the logs and the manifest disagree.
+    #[test]
+    fn replay_rejects_entry_covered_by_manifest() {
+        let fs = SimFs::new();
+        let dir = Path::new("/db");
+        let db = Db::open_with_fs(dir, Options::default(), Arc::new(fs.clone())).unwrap();
+        db.put(b"k", b"v").unwrap(); // seqno 1
+        db.flush().unwrap(); // the manifest's last sequence is now 1
+        db.close().unwrap();
+        drop(db);
+        let log = fs
+            .list(dir)
+            .unwrap()
+            .into_iter()
+            .find(|n| n.ends_with(".log"))
+            .unwrap();
+        let mut wal = WalWriter::new(fs.create(&dir.join(&log)).unwrap());
+        let mut batch = WriteBatch::new();
+        batch.put(b"k", b"stale");
+        wal.add_record(&batch.encode(1)).unwrap(); // seqno 1 again
+        wal.sync().unwrap();
+
+        let err = Db::open_with_fs(dir, Options::default(), Arc::new(fs.clone()))
+            .err()
+            .expect("open must fail");
+        assert!(
+            matches!(&err, Error::Corruption(m) if m.contains("already covered")),
+            "{err:?}"
+        );
+    }
+
     /// A record whose checksum is valid but whose sequence numbers are out of
     /// range must be reported as corruption, not overflow / panic. Planted in
     /// the live log of a real database, so that it's the replay that fails,
