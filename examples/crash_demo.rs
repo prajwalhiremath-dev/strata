@@ -33,13 +33,23 @@ fn main() -> strata::Result<()> {
                 Some("never") => SyncPolicy::Never,
                 _ => SyncPolicy::Always,
             };
-            let db = Db::open(
+            let opened = Db::open(
                 dir,
                 Options {
                     sync,
                     ..Options::default()
                 },
-            )?;
+            );
+            if let Err(strata::Error::Corruption(msg)) = &opened
+                && msg.contains("CURRENT is missing")
+            {
+                eprintln!(
+                    "{dir} holds files from an older strata (before milestone 5's manifest).\n\
+                     Remove it and run again:  rm -rf {dir}"
+                );
+                std::process::exit(2);
+            }
+            let db = opened?;
             println!("pid {} writing with {sync:?}", std::process::id());
             let mut out = std::io::stdout();
             for n in 0u64.. {
