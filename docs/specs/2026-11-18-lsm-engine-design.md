@@ -143,7 +143,7 @@ This is what makes crash testing possible without pulling the power cord.
 
 **Recovery on `open`:**
 1. Read `CURRENT`, then the manifest, to rebuild the Version.
-2. Replay any WAL files newer than the last flush into a memtable.
+2. Replay the WAL files numbered ≥ the manifest's `log_number` into a memtable.
 3. Discard a torn tail record with a bad CRC. Stop at corruption according to the `paranoid` option.
 4. Restore the seqno.
 
@@ -180,6 +180,24 @@ This is what makes crash testing possible without pulling the power cord.
   - **L0 grows without bound.** Every flush adds a table and reads check all of them. Compaction is M7.
   - **The directory listing is the source of truth for live tables** until the manifest in M5. It works for adding one file at a time. It can't express "replace these five files with these three" atomically, which compaction needs. That's the motivation for M5.
   - **The table footer grows from 48 to 56 bytes, and the format version goes from 1 to 2.** Chapter 03 said M4 wouldn't need a new format. That was true for the filter, but storing `max_seqno` does need one, and the chapter gets a correction.
+
+**Milestone 5 additions** (decided while planning M5):
+- **File names** share one number space: `{n:06}.log`, `{n:06}.sst`, `MANIFEST-{n:06}`. `CURRENT` holds exactly `MANIFEST-{n:06}\n`; `CURRENT.tmp` is `CURRENT` being replaced. `*.sst.tmp` is no longer written.
+- **Manifest:** the WAL record format, one `VersionEdit` per record. Edit fields are tagged (varint32 tag, then its fields): 1 `log_number`, 2 `next_file_number`, 3 `last_sequence`, 4 new file (level, number, file_size, smallest, largest), 5 deleted file (level, number). Unknown tags, truncated fields, repeated tags 1–3, levels ≥ 7 and bad key ranges are `Corruption`.
+- **Replaying a manifest:** a file added twice or deleted while absent, a counter never set, or a number ≥ `next_file_number` is `Corruption`. A torn tail is ignored; damage followed by valid records is always `Corruption`.
+- **`CURRENT` is replaced** by writing and syncing `CURRENT.tmp`, syncing the directory (so everything the new manifest names is durable first), renaming, and syncing the directory again.
+- **A new database** is a directory with no `CURRENT` and no `*.log` or `*.sst`. Its first open writes `MANIFEST-000001` and `CURRENT` before any log. No `CURRENT` but a log or table present is `Corruption("CURRENT is missing")`.
+- **Open:** read `CURRENT` and its manifest; take `next_file_number` as the larger of the manifest's and the directory's highest number + 1; open every listed table (missing, wrong size, or `max_seqno > last_sequence` is `Corruption`); replay logs numbered ≥ `log_number` (an entry ≤ `last_sequence` is `Corruption`); flush the replay to a table; create a new log; write a new manifest holding one snapshot edit; replace `CURRENT` (the commit point); delete obsolete files.
+- **Flush:** new log and directory sync; rotate; write the table (`{n}.sst`, finish, directory sync); append and sync the edit (the commit point); install the new version; delete obsolete files. Failures poison, including a failed manifest append.
+- **Obsolete files** (deleted without a directory sync): logs below `log_number`, manifests other than the current one, `CURRENT.tmp`, and tables in neither the current version nor any version a reader still holds.
+- **`SimFs`:** an unsynced rename over an existing file is undone by a crash (old contents restored); `crash_reordered` keeps or undoes such a rename as one change.
+- **Deviations in M5:**
+  - **Tables lose the `.sst.tmp`-then-rename step from M4.** The manifest edit is the commit point now, so a half-written table is an orphan, not a risk.
+  - **M4's replay-skip invariant is replaced by `log_number`.**
+  - **Milestone 4 directories are refused** ("CURRENT is missing"), with no migration.
+  - **The manifest is rotated only at open.** Size-based rotation comes when compaction makes edits frequent (M7).
+  - **`Version` has 7 levels but only L0 is used** until compaction (M7). Deleted-file edits and reference-counted deletion are built and tested now, but only tests exercise them until M7.
+  - **Table files are opened once per open and kept open** (one descriptor per live table). A table cache with a size limit is out of scope.
 
 ## 6. Testing strategy
 

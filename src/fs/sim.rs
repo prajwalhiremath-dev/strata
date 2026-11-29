@@ -47,6 +47,17 @@ struct State {
     /// Mutating calls allowed before the simulated process dies.
     kill_after: Option<usize>,
     killed: bool,
+    /// Renames onto an existing durable name, not yet made durable by a
+    /// `sync_dir`: a crash may undo them, so the old contents are kept.
+    replaced: Vec<Replaced>,
+}
+
+/// An unsynced rename that replaced `to`'s durable contents.
+#[derive(Debug)]
+struct Replaced {
+    from: PathBuf,
+    to: PathBuf,
+    old: SimFile,
 }
 
 /// Shared, cloneable in-memory filesystem. Clones see the same files.
@@ -116,8 +127,15 @@ impl State {
 
     /// Common crash bookkeeping; `tear` decides what happens to each file's
     /// unsynced bytes.
+    /// Undo an unsynced replacing rename: `to` gets its old contents back,
+    /// and `from` (whose name never stopped being durable) reappears.
+    fn undo_rename(&mut self, r: Replaced) {
+        self.files.insert(r.to, r.old);
+    }
+
     fn crash_with(&mut self, mut tear: impl FnMut(usize, &mut SimFile)) {
         self.epoch += 1;
+        self.replaced.clear();
         self.locks.clear();
         self.fail_next_append = false;
         self.fail_next_sync = false;
@@ -143,9 +161,11 @@ impl SimFs {
 
     /// Power loss: every unsynced byte and directory change is lost.
     pub fn crash(&self) {
-        self.state
-            .lock()
-            .crash_with(|_, f| f.data.truncate(f.synced_len));
+        let mut st = self.state.lock();
+        for r in std::mem::take(&mut st.replaced) {
+            st.undo_rename(r);
+        }
+        st.crash_with(|_, f| f.data.truncate(f.synced_len));
     }
 
     /// Power loss with *torn writes*: for each file, some of the unsynced
@@ -157,7 +177,11 @@ impl SimFs {
     ///   region on, the bytes replaced by zeros or garbage (the file size was
     ///   updated but the data never landed).
     pub fn crash_torn(&self, seed: u64) {
-        self.state.lock().crash_with(|i, f| {
+        let mut st = self.state.lock();
+        for r in std::mem::take(&mut st.replaced) {
+            st.undo_rename(r);
+        }
+        st.crash_with(|i, f| {
             let unsynced = f.data.len() - f.synced_len;
             if unsynced == 0 {
                 return;
@@ -183,17 +207,37 @@ impl SimFs {
     ///
     /// Without a `sync_dir` in between, nothing orders two directory
     /// changes: a later removal can survive while an earlier rename is lost.
-    /// (A rename counts as two changes here, so it can even come back as
-    /// both names or neither. Real disks keep a rename atomic, so this is
-    /// stricter than reality, never more lenient.)
+    /// A rename that replaced an existing file is decided as one change:
+    /// kept whole or undone whole. A rename onto a fresh name still counts as
+    /// two (the new name appearing, the old one going), so it can even come
+    /// back as both names or neither. Real disks keep every rename atomic, so
+    /// that is stricter than reality, never more lenient.
     pub fn crash_reordered(&self, seed: u64) {
         let mut st = self.state.lock();
         let mut rng = Rng::new(seed);
+        // A rename that replaced a file is one change: kept or undone whole.
+        let mut decided: BTreeSet<PathBuf> = BTreeSet::new();
+        for r in std::mem::take(&mut st.replaced) {
+            decided.insert(r.from.clone());
+            let (from_dir, from_name) = split(&r.from);
+            if rng.next().is_multiple_of(2) {
+                // Kept: `to` has the new contents, `from` is gone.
+                if let Some(names) = st.durable.get_mut(&from_dir) {
+                    names.remove(&from_name);
+                }
+            } else {
+                st.undo_rename(r);
+            }
+        }
         let dirs: Vec<PathBuf> = st.live.keys().cloned().collect();
         for dir in dirs {
             let live = st.live[&dir].clone();
-            let durable = st.durable.entry(dir).or_default();
-            let removed: Vec<String> = durable.difference(&live).cloned().collect();
+            let durable = st.durable.entry(dir.clone()).or_default();
+            let removed: Vec<String> = durable
+                .difference(&live)
+                .filter(|name| !decided.contains(&dir.join(name)))
+                .cloned()
+                .collect();
             let added: Vec<String> = live.difference(durable).cloned().collect();
             for name in removed {
                 if rng.next().is_multiple_of(2) {
@@ -438,12 +482,12 @@ impl FileSystem for SimFs {
         Ok(())
     }
 
-    /// Two simplifications, neither of which strata relies on: renaming a
-    /// file that still has an open writer isn't modelled (the old handle
-    /// keeps writing to the old name), and an unsynced rename onto an
-    /// existing file is undone by a crash as far as names go, but the target
-    /// keeps the new contents. strata only renames finished tables onto fresh
-    /// names.
+    /// Until the next `sync_dir`, a crash may undo the rename. When `to`
+    /// already existed durably, its old contents are kept aside so that the
+    /// undo restores them (strata replaces `CURRENT` this way). One
+    /// simplification: renaming a file that still has an open writer isn't
+    /// modelled (the old handle keeps writing to the old name); strata only
+    /// renames finished files.
     fn rename(&self, from: &Path, to: &Path) -> Result<()> {
         let mut st = self.state.lock();
         st.mutate()?;
@@ -459,7 +503,21 @@ impl FileSystem for SimFs {
             data: src.data.clone(),
             synced_len: src.synced_len,
         };
-        st.files.insert(to.to_path_buf(), copy);
+        let to_durable = st
+            .durable
+            .get(&to_dir)
+            .is_some_and(|s| s.contains(&to_name));
+        let already = st.replaced.iter().any(|r| r.to == to);
+        if let Some(old) = st.files.insert(to.to_path_buf(), copy)
+            && to_durable
+            && !already
+        {
+            st.replaced.push(Replaced {
+                from: from.to_path_buf(),
+                to: to.to_path_buf(),
+                old,
+            });
+        }
         // As with `remove`, `from`'s contents stay in `files`: if a crash
         // restores the durable names, the old name comes back with them.
         let (from_dir, from_name) = split(from);
@@ -480,6 +538,8 @@ impl FileSystem for SimFs {
             d != dir || names.contains(&name)
         });
         st.durable.insert(dir.to_path_buf(), names);
+        // Every rename in `dir` is durable now.
+        st.replaced.retain(|r| r.to.parent() != Some(dir));
         Ok(())
     }
 
@@ -732,6 +792,55 @@ mod tests {
         fs.rename(&p, &q).unwrap();
         assert_eq!(fs.read(&q).unwrap(), b"new");
         assert_eq!(fs.list(dir()).unwrap(), vec!["b.sst".to_string()]);
+    }
+
+    #[test]
+    fn unsynced_replacing_rename_undone_by_crash() {
+        let (fs, p) = setup();
+        let q = dir().join("b.sst");
+        synced_file(&fs, &p, b"new");
+        synced_file(&fs, &q, b"old");
+        fs.rename(&p, &q).unwrap();
+        fs.crash();
+        assert_eq!(
+            fs.read(&q).unwrap(),
+            b"old",
+            "the replace never became durable"
+        );
+        assert_eq!(fs.read(&p).unwrap(), b"new", "and the source is back");
+    }
+
+    #[test]
+    fn synced_replacing_rename_survives_crash() {
+        let (fs, p) = setup();
+        let q = dir().join("b.sst");
+        synced_file(&fs, &p, b"new");
+        synced_file(&fs, &q, b"old");
+        fs.rename(&p, &q).unwrap();
+        fs.sync_dir(dir()).unwrap();
+        fs.crash();
+        assert_eq!(fs.read(&q).unwrap(), b"new");
+        assert!(fs.read(&p).is_err());
+    }
+
+    #[test]
+    fn reordered_crash_replacing_rename_is_atomic() {
+        let mut kept = false;
+        let mut undone = false;
+        for seed in 0..64 {
+            let (fs, p) = setup();
+            let q = dir().join("b.sst");
+            synced_file(&fs, &p, b"new");
+            synced_file(&fs, &q, b"old");
+            fs.rename(&p, &q).unwrap();
+            fs.crash_reordered(seed);
+            match (fs.read(&p).ok(), fs.read(&q).unwrap()) {
+                (None, b) if b == b"new" => kept = true,
+                (Some(a), b) if a == b"new" && b == b"old" => undone = true,
+                other => panic!("seed {seed}: half a rename: {other:?}"),
+            }
+        }
+        assert!(kept && undone, "both outcomes occur");
     }
 
     #[test]
