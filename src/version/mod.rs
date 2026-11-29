@@ -11,6 +11,10 @@
 mod edit;
 #[allow(dead_code)] // the Db opens and flushes through these from Task 5 on
 mod manifest;
+#[allow(dead_code)]
+mod set;
+#[allow(dead_code)]
+mod state;
 
 pub use edit::{FileMeta, NUM_LEVELS, VersionEdit};
 pub use manifest::read_manifest;
