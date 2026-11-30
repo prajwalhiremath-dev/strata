@@ -189,6 +189,14 @@ fn fault_mid_scan() {
         db.scan(Unbounded, Unbounded),
         Err(Error::Corruption(_))
     ));
+
+    // Damage in the very first block is found while positioning, so
+    // creating the iterator fails.
+    fs.corrupt_byte(&path, 10);
+    assert!(matches!(
+        db.iter(Unbounded, Unbounded),
+        Err(Error::Corruption(_))
+    ));
 }
 
 #[test]

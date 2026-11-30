@@ -256,6 +256,10 @@ impl Db {
     /// flushes don't change what it returns. It holds one entry per source
     /// in memory, not the whole range.
     ///
+    /// Creating it reads the first block of each source, so it can fail
+    /// with an I/O error or `Corruption`; later errors come from `next`,
+    /// once, after which it returns `None`.
+    ///
     /// ```
     /// use std::ops::Bound::{Included, Unbounded};
     /// let db = strata::Db::open_in_memory(strata::Options::default())?;

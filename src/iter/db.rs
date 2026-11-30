@@ -19,7 +19,10 @@ use crate::{Error, Result};
 /// returns: it holds the read state it started from, which keeps those
 /// tables from being deleted (chapter 06).
 ///
-/// An error is yielded once; after it, the iterator returns `None`.
+/// Creating it already positions every source on the start key, so
+/// [`Db::iter`](crate::Db::iter) itself can fail (for example with
+/// `Corruption` if that first block is damaged). After that, an error is
+/// yielded once by `next`; after it, the iterator returns `None`.
 pub struct DbIter {
     inner: MergingIter,
     /// Holds the version (and so its tables) for the iterator's life.
@@ -236,8 +239,93 @@ mod tests {
         }
     }
 
+    /// A table whose checksums are valid but which holds a key too short to
+    /// be an internal key: every read path reports corruption, none panics.
+    #[test]
+    fn short_key_in_a_table_is_corruption() {
+        use crate::fs::FileSystem;
+        use crate::sstable::Table;
+        use crate::sstable::block::BlockBuilder;
+        use crate::sstable::format::{BLOCK_TRAILER_LEN, BlockHandle, Footer, append_trailer};
+        use crate::version::FileMeta;
+        use std::path::Path;
+
+        // The builder refuses such a key, so write the bytes by hand: one
+        // data block and an index block, each holding the key "abc".
+        let block = |key: &[u8], value: &[u8]| {
+            let mut b = BlockBuilder::new(1);
+            b.add(key, value);
+            let mut out = b.finish();
+            append_trailer(&mut out);
+            out
+        };
+        let mut file = block(b"abc", b"v");
+        let data = BlockHandle {
+            offset: 0,
+            size: (file.len() - BLOCK_TRAILER_LEN) as u64,
+        };
+        let mut handle = Vec::new();
+        data.encode_to(&mut handle);
+        let index_at = file.len() as u64;
+        let index = block(b"abc", &handle);
+        let index_size = (index.len() - BLOCK_TRAILER_LEN) as u64;
+        file.extend_from_slice(&index);
+        let footer = Footer {
+            index: BlockHandle {
+                offset: index_at,
+                size: index_size,
+            },
+            filter: BlockHandle { offset: 0, size: 0 },
+            max_seqno: 0,
+        };
+        file.extend_from_slice(&footer.encode());
+        let fs = SimFs::new();
+        fs.create_dir_all(Path::new("/t")).unwrap();
+        let path = Path::new("/t/bad.sst");
+        fs.create(path).unwrap().append(&file).unwrap();
+        let bad = Arc::new(TableFile {
+            meta: FileMeta {
+                number: 1,
+                file_size: file.len() as u64,
+                smallest: InternalKey::new(b"a", 1, ValueKind::Put).encode(),
+                largest: InternalKey::new(b"b", 1, ValueKind::Put).encode(),
+            },
+            table: Arc::new(Table::open(fs.open_random(path).unwrap()).unwrap()),
+        });
+        let mem = Memtable::new();
+        mem.insert(5, ValueKind::Put, b"zz", b"1"); // a second source to merge
+        let state = Arc::new(ReadState {
+            mem: Arc::new(mem),
+            imm: None,
+            version: Arc::new(version_of(vec![vec![bad]])),
+        });
+        let corrupt = |r: Result<()>| matches!(r, Err(Error::Corruption(_)));
+        let scan = |s: Bound<&[u8]>| -> Result<()> {
+            DbIter::new(
+                state.clone(),
+                9,
+                s,
+                Bound::Unbounded,
+                Arc::new(AtomicBool::new(false)),
+            )?
+            .collect::<Result<Vec<_>>>()
+            .map(|_| ())
+        };
+        assert!(corrupt(scan(Bound::Unbounded)), "unbounded scan");
+        assert!(corrupt(scan(Bound::Included(b"a"))), "seek");
+        assert!(corrupt(state.version.get(b"a", 9).map(|_| ())), "get");
+    }
+
     fn arb_key() -> impl Strategy<Value = Vec<u8>> {
         proptest::collection::vec(b'a'..=b'e', 1..=3)
+    }
+
+    fn arb_bound() -> impl Strategy<Value = Bound<Vec<u8>>> {
+        prop_oneof![
+            arb_key().prop_map(Bound::Included),
+            arb_key().prop_map(Bound::Excluded),
+            Just(Bound::Unbounded),
+        ]
     }
 
     proptest! {
@@ -254,7 +342,7 @@ mod tests {
             l1_cuts in proptest::collection::vec(0usize..=200, 0..5),
             l2_cuts in proptest::collection::vec(0usize..=200, 0..5),
             snapshots in proptest::collection::vec(0u64..=201, 1..6),
-            bounds in proptest::collection::vec((arb_key(), arb_key()), 0..4),
+            bounds in proptest::collection::vec((arb_bound(), arb_bound()), 0..6),
         ) {
             // Oldest to newest: L2 | L1 | L0 | imm | mem.
             let n = ops.len();
@@ -307,16 +395,23 @@ mod tests {
                 let all: Vec<_> = model.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
                 prop_assert_eq!(open(Bound::Unbounded, Bound::Unbounded), all, "all @{}", snap);
                 for (a, b) in &bounds {
+                    let (a, b) = (a.as_ref().map(Vec::as_slice), b.as_ref().map(Vec::as_slice));
+                    let after_start = |k: &[u8]| match a {
+                        Bound::Included(s) => k >= s,
+                        Bound::Excluded(s) => k > s,
+                        Bound::Unbounded => true,
+                    };
+                    let before_end = |k: &[u8]| match b {
+                        Bound::Included(e) => k <= e,
+                        Bound::Excluded(e) => k < e,
+                        Bound::Unbounded => true,
+                    };
                     let want: Vec<_> = model
                         .iter()
-                        .filter(|(k, _)| k.as_slice() > a.as_slice() && k.as_slice() <= b.as_slice())
+                        .filter(|(k, _)| after_start(k) && before_end(k))
                         .map(|(k, v)| (k.clone(), v.clone()))
                         .collect();
-                    prop_assert_eq!(
-                        open(Bound::Excluded(a), Bound::Included(b)),
-                        want,
-                        "({:?}, {:?}] @{}", a, b, snap
-                    );
+                    prop_assert_eq!(open(a, b), want, "{:?}..{:?} @{}", a, b, snap);
                 }
             }
         }

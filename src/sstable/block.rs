@@ -33,6 +33,17 @@ fn corrupt(msg: &str) -> Error {
     Error::Corruption(format!("block: {msg}"))
 }
 
+/// Every key in a block is an encoded internal key, so it holds at least
+/// the 8-byte trailer. A shorter one can only come from a damaged or hostile
+/// file whose checksum still matches; catching it here keeps it away from
+/// `compare_encoded`, which would panic on it.
+fn check_key_len(key: &[u8]) -> Result<()> {
+    if key.len() < 8 {
+        return Err(corrupt("key shorter than an internal key's trailer"));
+    }
+    Ok(())
+}
+
 fn read_u32(buf: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(buf[at..at + 4].try_into().expect("4 bytes"))
 }
@@ -209,7 +220,9 @@ impl Block {
         if shared != 0 {
             return Err(corrupt("restart entry has a shared prefix"));
         }
-        Ok(&self.data[key])
+        let key = &self.data[key];
+        check_key_len(key)?;
+        Ok(key)
     }
 }
 
@@ -316,6 +329,10 @@ impl BlockIter {
             Ok((shared, key, value, next)) => {
                 self.key.truncate(shared);
                 self.key.extend_from_slice(&b.data[key]);
+                if let Err(e) = check_key_len(&self.key) {
+                    self.valid = false;
+                    return Err(e);
+                }
                 self.value = value;
                 self.next = next;
                 self.valid = true;
