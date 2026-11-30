@@ -13,8 +13,10 @@
 //! checksum), so `seek*` and `next` return `Result`.
 
 mod mem;
+mod merge;
 
 pub(crate) use mem::MemIter;
+pub(crate) use merge::MergingIter;
 
 use crate::Result;
 
@@ -35,6 +37,80 @@ pub(crate) trait InternalIterator: Send {
     fn seek(&mut self, target: &[u8]) -> Result<()>;
     /// Move to the next entry. A no-op when not valid.
     fn next(&mut self) -> Result<()>;
+}
+
+/// Test helpers shared by the cursor tests.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use super::InternalIterator;
+    use crate::key::compare_encoded;
+    use crate::{Error, Result};
+
+    /// A cursor over a sorted `Vec`, which can be told to fail on its n-th
+    /// move (`seek_to_first`, `seek` or `next`, counting from 1).
+    pub(crate) struct VecIter {
+        entries: Vec<(Vec<u8>, Vec<u8>)>,
+        pos: usize,
+        moves: usize,
+        fail_on: Option<usize>,
+    }
+
+    impl VecIter {
+        /// `entries` must be sorted by `compare_encoded`.
+        pub(crate) fn new(entries: Vec<(Vec<u8>, Vec<u8>)>) -> VecIter {
+            let pos = entries.len(); // not valid until positioned
+            VecIter {
+                entries,
+                pos,
+                moves: 0,
+                fail_on: None,
+            }
+        }
+
+        pub(crate) fn failing_on(mut self, n: usize) -> VecIter {
+            self.fail_on = Some(n);
+            self
+        }
+
+        fn moved(&mut self) -> Result<()> {
+            self.moves += 1;
+            if self.fail_on == Some(self.moves) {
+                return Err(Error::Corruption("injected cursor failure".into()));
+            }
+            Ok(())
+        }
+    }
+
+    impl InternalIterator for VecIter {
+        fn valid(&self) -> bool {
+            self.pos < self.entries.len()
+        }
+        fn key(&self) -> &[u8] {
+            &self.entries[self.pos].0
+        }
+        fn value(&self) -> &[u8] {
+            &self.entries[self.pos].1
+        }
+        fn seek_to_first(&mut self) -> Result<()> {
+            self.moved()?;
+            self.pos = 0;
+            Ok(())
+        }
+        fn seek(&mut self, target: &[u8]) -> Result<()> {
+            self.moved()?;
+            self.pos = self
+                .entries
+                .partition_point(|(k, _)| compare_encoded(k, target).is_lt());
+            Ok(())
+        }
+        fn next(&mut self) -> Result<()> {
+            if self.valid() {
+                self.moved()?;
+                self.pos += 1;
+            }
+            Ok(())
+        }
+    }
 }
 
 #[cfg(test)]
