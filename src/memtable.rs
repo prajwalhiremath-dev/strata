@@ -13,7 +13,9 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use parking_lot::RwLock;
 
-use crate::key::{InternalKey, MAX_SEQNO, SeqNo, ValueKind};
+#[cfg(test)]
+use crate::key::MAX_SEQNO;
+use crate::key::{InternalKey, SeqNo, ValueKind};
 
 /// Rough per-entry bookkeeping cost (seqno, kind, map node overhead) used for
 /// the size estimate that decides when the memtable is "full".
@@ -33,6 +35,7 @@ pub(crate) enum Lookup {
 
 /// One row of a scan: a user key and its newest visible value, or `None`
 /// for a tombstone.
+#[cfg(test)]
 pub(crate) type ScanRow = (Vec<u8>, Option<Vec<u8>>);
 
 pub(crate) struct Memtable {
@@ -78,7 +81,11 @@ impl Memtable {
 
     /// Newest visible version of every user key in `[start, end]` (bounds as
     /// given), in ascending key order. `None` marks a tombstone; the caller
-    /// decides whether to hide it (Db) or keep it (merging with disk, later).
+    /// decides whether to hide it.
+    ///
+    /// Since milestone 6 reads go through `MemIter`; this stays as a simple
+    /// oracle for tests.
+    #[cfg(test)]
     pub(crate) fn scan(
         &self,
         start: Bound<&[u8]>,

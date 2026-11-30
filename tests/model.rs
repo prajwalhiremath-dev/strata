@@ -6,8 +6,8 @@
 //! *shrinks* it to the smallest sequence that still fails.
 //!
 //! Milestone 2 added Reopen and Crash, milestone 4 Flush and a tiny memtable
-//! (so writes flush to tables constantly); later milestones add more
-//! (Snapshot, ...), so every new layer is tested against the same simple
+//! (so writes flush to tables constantly), milestone 6 iterators that stay
+//! open across writes and flushes; later milestones add more (Snapshot, ...), so every new layer is tested against the same simple
 //! truth.
 
 use std::collections::BTreeMap;
@@ -18,6 +18,8 @@ use std::sync::Arc;
 
 use strata::fs::SimFs;
 use strata::{Db, Options, SyncPolicy, WriteBatch};
+
+type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
 #[derive(Debug, Clone)]
 enum Op {
@@ -36,6 +38,12 @@ enum Op {
     Crash(u64),
     /// Write the memtable to an L0 table now.
     Flush,
+    /// Open an iterator over everything and remember the model as it is
+    /// now (replacing any iterator already open).
+    IterStart,
+    /// Drain the open iterator: it must return the model as it was at
+    /// `IterStart`, whatever happened since.
+    IterDrain,
 }
 
 /// Tiny key alphabet (1–3 bytes from a..=e) so the same keys are hit often:
@@ -59,6 +67,8 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Reopen),
         1 => any::<u64>().prop_map(Op::Crash),
         1 => Just(Op::Flush),
+        1 => Just(Op::IterStart),
+        1 => Just(Op::IterDrain),
     ]
 }
 
@@ -75,16 +85,30 @@ proptest! {
         };
         let mut db = open();
         let mut model: BTreeMap<Vec<u8>, Vec<u8>> = BTreeMap::new();
+        let mut open_iter: Option<(strata::DbIter, Model)> = None;
 
         for op in ops {
             match op {
                 Op::Reopen => {
+                    open_iter = None; // its database is about to close
                     db.close().unwrap();
                     db = open();
                 }
                 Op::Crash(seed) => {
+                    open_iter = None; // a crash kills its file handles
                     fs.crash_reordered(seed);
                     db = open();
+                }
+                Op::IterStart => {
+                    let it = db.iter(std::ops::Bound::Unbounded, std::ops::Bound::Unbounded).unwrap();
+                    open_iter = Some((it, model.clone()));
+                }
+                Op::IterDrain => {
+                    if let Some((it, at_start)) = open_iter.take() {
+                        let got: Vec<_> = it.collect::<strata::Result<_>>().unwrap();
+                        let want: Vec<_> = at_start.into_iter().collect();
+                        prop_assert_eq!(got, want, "iterator drained after later writes");
+                    }
                 }
                 Op::Flush => db.flush().unwrap(),
                 Op::Put(k, v) => {

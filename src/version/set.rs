@@ -34,6 +34,7 @@ pub(crate) struct Version {
 }
 
 impl Version {
+    #[cfg(test)]
     pub(crate) fn files(&self, level: usize) -> &[Arc<TableFile>] {
         &self.levels[level]
     }
@@ -54,7 +55,6 @@ impl Version {
     ///   internal-key order**. Searching by user key alone would be wrong
     ///   when a key's versions span two tables: it would pick the earlier
     ///   table even when the visible version is in the later one.
-    #[allow(dead_code)] // used from milestone 6 Task 4 (Db::get)
     pub(crate) fn get(&self, key: &[u8], snapshot: SeqNo) -> Result<Lookup> {
         for t in &self.levels[0] {
             if key < user_key(&t.meta.smallest) || key > user_key(&t.meta.largest) {
@@ -82,7 +82,6 @@ impl Version {
 
     /// Cursors over every table: one per L0 table (newest first), then one
     /// [`LevelIter`] per non-empty deeper level.
-    #[allow(dead_code)] // used from milestone 6 Task 4 (DbIter)
     pub(crate) fn iterators(&self) -> Vec<Box<dyn InternalIterator>> {
         let mut out: Vec<Box<dyn InternalIterator>> = self.levels[0]
             .iter()

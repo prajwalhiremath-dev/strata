@@ -120,9 +120,18 @@ fn split(buf: &[u8]) -> Result<(&[u8], u64)> {
 
 /// The user-key part of an encoded internal key (empty if it is too short
 /// to hold a trailer).
-#[allow(dead_code)] // used from milestone 6 Task 4 (via Version::get)
 pub(crate) fn user_key(encoded: &[u8]) -> &[u8] {
     &encoded[..encoded.len().saturating_sub(TRAILER_LEN)]
+}
+
+/// Split an encoded internal key into its parts without copying.
+pub(crate) fn parse_encoded(encoded: &[u8]) -> Result<(&[u8], SeqNo, ValueKind)> {
+    let (user_key, trailer) = split(encoded)?;
+    Ok((
+        user_key,
+        trailer >> 8,
+        ValueKind::from_u8((trailer & 0xff) as u8)?,
+    ))
 }
 
 /// Compare two *encoded* internal keys without decoding (no allocation).

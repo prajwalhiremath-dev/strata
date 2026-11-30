@@ -12,10 +12,12 @@
 //! the cursor without copying, and every move can fail (a block read, a
 //! checksum), so `seek*` and `next` return `Result`.
 
+mod db;
 mod level;
 mod mem;
 mod merge;
 
+pub use db::DbIter;
 pub(crate) use level::LevelIter;
 pub(crate) use mem::MemIter;
 pub(crate) use merge::MergingIter;

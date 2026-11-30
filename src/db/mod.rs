@@ -5,8 +5,8 @@
 //! - `mem`: the memtable new writes go into;
 //! - `imm`: a full memtable being written to disk (only during a flush);
 //! - `version`: the live tables per level, as the manifest records them. L0
-//!   tables may overlap in key range, so a read checks each, newest first
-//!   (compaction, milestone 7, fixes that).
+//!   tables may overlap in key range, so a read checks each, newest first;
+//!   deeper levels don't, so a read binary-searches each (chapter 06).
 //!
 //! These three form one [`ReadState`], swapped as a whole behind an
 //! `RwLock<Arc<_>>`. A reader clones the `Arc` and searches without holding
@@ -37,7 +37,6 @@ pub(crate) mod files;
 mod flush;
 mod recovery;
 
-use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -45,12 +44,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use parking_lot::{Mutex, RwLock};
 
+use crate::DbIter;
 use crate::batch::{BatchOp, MAX_VALUE_LEN, WriteBatch};
 use crate::fs::{FileLock, FileSystem, OsFs, SimFs};
 use crate::key::{MAX_SEQNO, SeqNo, ValueKind};
 use crate::memtable::{Lookup, Memtable};
 use crate::options::{Options, SyncPolicy};
-use crate::version::NUM_LEVELS;
 use crate::version::set::{Version, VersionSet};
 use crate::wal::WalWriter;
 use crate::{Error, Result};
@@ -87,7 +86,8 @@ struct DbInner {
     /// Last sequence number whose batch is fully applied. Readers use it as
     /// their snapshot.
     visible_seqno: AtomicU64,
-    closed: AtomicBool,
+    /// Shared with every open `DbIter`, which reports `Closed` once set.
+    closed: Arc<AtomicBool>,
 }
 
 struct Writer {
@@ -148,7 +148,7 @@ impl Db {
                     lock: Some(lock),
                 }),
                 visible_seqno: AtomicU64::new(r.last_seqno),
-                closed: AtomicBool::new(false),
+                closed: Arc::new(AtomicBool::new(false)),
             }),
         })
     }
@@ -239,44 +239,38 @@ impl Db {
                 Lookup::NotFound => {}
             }
         }
-        for t in (0..NUM_LEVELS).flat_map(|l| state.version.files(l)) {
-            match t.table.get(key, snapshot)? {
-                Lookup::Found(v) => return Ok(Some(v)),
-                Lookup::Deleted => return Ok(None),
-                Lookup::NotFound => {}
-            }
+        match state.version.get(key, snapshot)? {
+            Lookup::Found(v) => Ok(Some(v)),
+            Lookup::Deleted | Lookup::NotFound => Ok(None),
         }
-        Ok(None)
     }
 
-    /// All live key/value pairs with keys inside the bounds, in key order.
-    ///
-    /// Collects every source's matches into memory, then merges; streaming
-    /// iterators replace this in milestone 6.
+    /// All live key/value pairs with keys inside the bounds, in key order,
+    /// collected into a `Vec`. [`Db::iter`] streams the same rows.
     pub fn scan(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        self.iter(start, end)?.collect()
+    }
+
+    /// A streaming iterator over the live key/value pairs with keys inside
+    /// the bounds, in key order, as of now: later writes, deletes and
+    /// flushes don't change what it returns. It holds one entry per source
+    /// in memory, not the whole range.
+    ///
+    /// ```
+    /// use std::ops::Bound::{Included, Unbounded};
+    /// let db = strata::Db::open_in_memory(strata::Options::default())?;
+    /// db.put(b"a", b"1")?;
+    /// db.put(b"b", b"2")?;
+    /// let mut it = db.iter(Included(b"b"), Unbounded)?;
+    /// db.put(b"c", b"3")?; // after the iterator: not seen
+    /// assert_eq!(it.next().transpose()?, Some((b"b".to_vec(), b"2".to_vec())));
+    /// assert!(it.next().is_none());
+    /// # Ok::<(), strata::Error>(())
+    /// ```
+    pub fn iter(&self, start: Bound<&[u8]>, end: Bound<&[u8]>) -> Result<DbIter> {
         self.check_open()?;
         let (snapshot, state) = self.read_view();
-        // Sources hold disjoint seqno ranges, newer sources higher ones, so
-        // the first source (newest first) that has a key has its newest
-        // visible version. Tombstones take part in the merge, so an older
-        // value under a newer tombstone stays hidden; drop them only after.
-        let mut merged: BTreeMap<Vec<u8>, Option<Vec<u8>>> = BTreeMap::new();
-        let mut take = |rows: Vec<crate::memtable::ScanRow>| {
-            for (k, v) in rows {
-                merged.entry(k).or_insert(v);
-            }
-        };
-        take(state.mem.scan(start, end, snapshot));
-        if let Some(imm) = &state.imm {
-            take(imm.scan(start, end, snapshot));
-        }
-        for t in (0..NUM_LEVELS).flat_map(|l| state.version.files(l)) {
-            take(t.table.scan(start, end, snapshot)?);
-        }
-        Ok(merged
-            .into_iter()
-            .filter_map(|(k, v)| v.map(|v| (k, v)))
-            .collect())
+        DbIter::new(state, snapshot, start, end, self.inner.closed.clone())
     }
 
     /// A snapshot seqno and the sources to search.

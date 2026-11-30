@@ -21,8 +21,6 @@ mod coding;
 mod db;
 mod error;
 pub mod fs;
-// Used from Task 4 of milestone 6 (DbIter); allowed until then.
-#[allow(dead_code, unused_imports)]
 mod iter;
 pub mod key;
 mod memtable;
@@ -34,5 +32,6 @@ mod wal;
 pub use batch::{MAX_VALUE_LEN, WriteBatch};
 pub use db::{Db, MAX_KEY_LEN};
 pub use error::{Error, Result};
+pub use iter::DbIter;
 pub use options::{Options, SyncPolicy};
 pub use sstable::TableOptions;

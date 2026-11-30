@@ -1,7 +1,5 @@
 //! [`MergingIter`]: one sorted stream out of many sorted cursors.
 
-use std::cmp::Ordering;
-
 use super::InternalIterator;
 use crate::Result;
 use crate::key::compare_encoded;
@@ -143,7 +141,7 @@ impl std::fmt::Debug for MergingIter {
 
 /// `Ordering` of two encoded keys, for tests that build sorted inputs.
 #[cfg(test)]
-fn by_key(a: &(Vec<u8>, Vec<u8>), b: &(Vec<u8>, Vec<u8>)) -> Ordering {
+fn by_key(a: &(Vec<u8>, Vec<u8>), b: &(Vec<u8>, Vec<u8>)) -> std::cmp::Ordering {
     compare_encoded(&a.0, &b.0)
 }
 

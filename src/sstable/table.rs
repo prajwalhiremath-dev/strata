@@ -1,6 +1,8 @@
 //! [`Table`]: reads an SSTable written by [`TableBuilder`](super::TableBuilder).
 
-use std::ops::{Bound, Deref};
+#[cfg(test)]
+use std::ops::Bound;
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,7 +12,9 @@ use super::format::{BLOCK_TRAILER_LEN, BlockHandle, FOOTER_LEN, Footer, check_tr
 use crate::fs::RandomAccessFile;
 use crate::iter::InternalIterator;
 use crate::key::{InternalKey, MAX_SEQNO, SeqNo, ValueKind};
-use crate::memtable::{Lookup, ScanRow};
+use crate::memtable::Lookup;
+#[cfg(test)]
+use crate::memtable::ScanRow;
 use crate::{Error, Result};
 
 /// An open, immutable SSTable. The index block and the bloom filter stay in
@@ -134,6 +138,10 @@ impl Table {
     /// Like `Memtable::scan`: the newest version visible at `snapshot` of
     /// every user key in the range, ascending. `None` marks a tombstone, which
     /// the caller needs to hide older values in other sources.
+    ///
+    /// Since milestone 6 reads go through the cursor; this stays as a
+    /// simple oracle for tests (`table_matches_memtable`).
+    #[cfg(test)]
     pub(crate) fn scan(
         &self,
         start: Bound<&[u8]>,
