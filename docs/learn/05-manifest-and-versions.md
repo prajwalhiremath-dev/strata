@@ -185,6 +185,8 @@ The `VersionSet` (owned by the writer) keeps a `Weak` reference to every version
 
 **How much this matters today.** strata opens every table once and keeps the descriptor open. On Unix, deleting a file a process still has open is harmless: the data stays readable until the last descriptor closes. It matters on Windows, where an open file can't be deleted. It matters for any design that opens files lazily by name, such as a table cache. And `SimFs` takes the strict view: once a deletion is synced, a stale reader's reads fail, so the test would notice. Until compaction (milestone 7), nothing in normal operation deletes a live table, so the mechanism runs only in tests for now.
 
+> **Changed in milestone 6:** readers now hold a version for a long time. A `DbIter` keeps the read state, and so the version, from creation until it's dropped, which is exactly the reader this mechanism protects (chapter 06 §3.6). Versions also gained `get` and `iterators`, and levels 1 and deeper must not overlap: `ManifestState::apply` rejects an edit that would break that (chapter 06 §3.8).
+
 ### 3.9 A new database, and a lost `CURRENT`
 
 With no `CURRENT`, there are two possibilities:

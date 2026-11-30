@@ -216,7 +216,7 @@ You'll reproduce both in *Try it yourself*.
 | Seqno in the key | Timestamps | Clocks go backwards and two writes can share a timestamp. A counter under the write lock is strictly increasing and unique. |
 | Tombstones | Remove from the memtable | Removing from memory doesn't remove the older value on disk, which would reappear. Tombstones are the only option once data is immutable. |
 | Global write mutex | Lock-free seqno via `fetch_add` | Two writers could then insert out of order, and publishing correctly would need extra machinery. Group commit (milestone 8) is the standard way to get concurrency here. |
-| `Vec<(k, v)>` results from `scan` | A streaming iterator | Simpler for now. Merging iterators over many files arrive in milestone 6, and `scan` will become an iterator then. |
+| `Vec<(k, v)>` results from `scan` | A streaming iterator | Simpler for now. Merging iterators over many files arrive in milestone 6, and `scan` will become an iterator then. *Milestone 6: `Db::iter` streams; `scan` keeps returning a `Vec`, collected from it. The memtable's own `scan` is now a test oracle; reads go through `MemIter`, which re-seeks under the read lock on every step (chapter 06 §3.2).* |
 
 ---
 

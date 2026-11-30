@@ -4,7 +4,7 @@ An embedded key-value storage engine in Rust, built from scratch on a **log-stru
 
 I'm building it in small milestones. Each milestone has its own code, tests and a learning chapter that explains what the layer does, why it's designed that way, and which alternatives were rejected.
 
-> **Status:** milestone 5 of 11. Durable writes through a checksummed write-ahead log, full memtables flushed to sorted tables (SSTables) with a bloom filter each, and a **manifest** that records which tables are live, so every change to the file set commits in one atomic step. Crash recovery is tested at every filesystem step of a first-ever open, a normal open and a flush, including crashes that persist directory changes out of order. Next: merging iterators and streaming range scans. See the [milestone table](docs/specs/2026-11-18-lsm-engine-design.md#8-milestones-each-ends-at-a-stop-point).
+> **Status:** milestone 6 of 11. Durable writes through a checksummed write-ahead log, full memtables flushed to sorted tables (SSTables) with a bloom filter each, and a **manifest** that records which tables are live, so every change to the file set commits in one atomic step. Crash recovery is tested at every filesystem step of a first-ever open, a normal open and a flush. Range reads **stream** through a k-way merging iterator over a snapshot fixed at creation, and point lookups are ready for non-overlapping levels. Next: compaction. See the [milestone table](docs/specs/2026-11-18-lsm-engine-design.md#8-milestones-each-ends-at-a-stop-point).
 
 ![strata architecture](docs/specs/strata-architecture.svg)
 
@@ -19,6 +19,7 @@ I'm building it in small milestones. Each milestone has its own code, tests and 
 ## Quick look
 
 ```rust
+use std::ops::Bound;
 use strata::{Db, Options, WriteBatch};
 
 let db = Db::open("my-data", Options::default())?; // recovers after a crash
@@ -29,6 +30,11 @@ batch.put(b"x", b"1").put(b"y", b"1"); // applied atomically
 db.write(batch)?;
 
 assert_eq!(db.get(b"user:1")?, Some(b"alice".to_vec()));
+
+// Streams rows in key order, as of this moment; later writes aren't seen.
+for row in db.iter(Bound::Included(b"user:"), Bound::Unbounded)? {
+    let (key, value) = row?;
+}
 ```
 
 ## Build and test
@@ -40,6 +46,7 @@ cargo run --release --example crash_demo -- write /tmp/strata-demo always   # ch
 cargo run --release --example sst_layout                                     # chapter 03: restart interval vs file size
 cargo run --release --example bloom_demo                                     # chapter 04: filter size vs false positives, flushes
 cargo run --release --example manifest_demo                                  # chapter 05: manifest edits, walking a flush's commit point
+cargo run --release --example scan_demo                                      # chapter 06: entries a scan passes over per row, streaming
 ```
 
 Database directories from before milestone 5 (no `CURRENT` file) are refused with "CURRENT is missing". There's no migration, so remove an old demo directory before reusing it: `rm -rf /tmp/strata-demo`.

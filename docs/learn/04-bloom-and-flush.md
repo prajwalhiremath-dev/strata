@@ -201,6 +201,8 @@ for source in [mem, imm, tables newest-first] {
 - **The order of the two loads matters.** If the state were cloned first, a flush could rotate in a new memtable, a writer could put seqno `s` into it and publish `s`, and the reader would then search the *old* state with snapshot `s`. The old state doesn't contain `s`. Loading the seqno first is safe, because data only moves from newer sources to older ones, and `imm` stays in the state until its table is published. `reader_during_flushes` hammers this: one thread reads 100 keys in a loop while another thread's writes cause dozens of flushes.
 - **`scan` merges.** It collects each source's rows, then keeps the first one per user key (sources are newest first and hold disjoint seqno ranges). Tombstones take part in the merge and are dropped only afterwards. Otherwise an older table's value would reappear from under a newer delete.
 
+> **Changed in milestone 6:** `scan` no longer collects per source. It drains the streaming `Db::iter`, which merges every source's cursor with a heap and applies the same two rules (newest visible version decides; tombstones count before they're hidden) one key at a time. The order of the two loads above is unchanged, and an iterator now holds its read state for its whole life. Chapter 06 §3.5–3.6.
+
 ### 3.11 L0 overlap and read amplification
 
 Every flush adds a table, and nothing removes them yet. A lookup for a key that exists only in the oldest table checks `mem`, then every table's filter. With filters, each table that doesn't have it costs one in-memory filter probe, plus a block read 0.8% of the time. A **scan** has no filter to help: it reads every table. This growth of work per read with the number of files is **read amplification**. Compaction (milestone 7) bounds it by merging L0 into sorted, non-overlapping levels.
@@ -265,7 +267,7 @@ Which tables are live? For now, **every `{n}.sst` in the directory**. That works
 | deviation | why for now | fixed in |
 |---|---|---|
 | The flush runs on the writer's thread; a write that triggers it waits | simplest correct version; makes every crash point testable | M8 (background flush, with group commit) |
-| `scan` collects every source's results into memory, then merges | correct and simple | M6 (streaming merging iterators) |
+| `scan` collects every source's results into memory, then merges | correct and simple | M6 (streaming merging iterators): **done**, chapter 06 |
 | L0 grows without bound; every read checks every table, and each table is an open file (on macOS the default shell limit is 256 descriptors: check with `ulimit -n`) | no compaction yet | M7 (compaction) |
 | The directory listing decides which tables are live | enough for adding one file at a time | M5 (manifest) |
 | The footer grew from 48 to 56 bytes; format version 2 | `max_seqno` had nowhere else to go | (permanent) |
