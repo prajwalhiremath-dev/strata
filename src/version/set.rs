@@ -22,7 +22,7 @@ use crate::wal::WalWriter;
 /// An open table and what the manifest records about it.
 pub(crate) struct TableFile {
     pub(crate) meta: FileMeta,
-    pub(crate) table: Table,
+    pub(crate) table: Arc<Table>,
 }
 
 #[derive(Default)]
@@ -186,7 +186,7 @@ mod tests {
                 smallest: meta.smallest,
                 largest: meta.largest,
             },
-            table: Table::open(fs.open_random(&path).unwrap()).unwrap(),
+            table: Arc::new(Table::open(fs.open_random(&path).unwrap()).unwrap()),
         })
     }
 

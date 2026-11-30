@@ -176,7 +176,7 @@ This is what makes crash testing possible without pulling the power cord.
 - **`SimFs::crash_reordered(seed)`**: a power loss that keeps an arbitrary subset of unsynced directory changes. POSIX doesn't order unsynced directory changes. Plain `crash()` treats `sync_dir` as an atomic snapshot, so it can't see a missing `sync_dir` between two directory changes. `sync_dir` also drops the contents of files that can no longer come back, so an in-memory `Db` doesn't keep deleted files.
 - **Deviations in M4:**
   - **Flush runs on the writer's thread.** A write that triggers it waits for it. The background flush thread arrives in M8 with group commit.
-  - **`scan` collects the results from every source into memory** before returning them. Streaming merging iterators are M6.
+  - **`scan` collects the results from every source into memory** before returning them. Streaming merging iterators are M6. *Resolved in M6: `scan` collects from the streaming `Db::iter`.*
   - **L0 grows without bound.** Every flush adds a table and reads check all of them. Compaction is M7.
   - **The directory listing is the source of truth for live tables** until the manifest in M5. It works for adding one file at a time. It can't express "replace these five files with these three" atomically, which compaction needs. That's the motivation for M5.
   - **The table footer grows from 48 to 56 bytes, and the format version goes from 1 to 2.** Chapter 03 said M4 wouldn't need a new format. That was true for the filter, but storing `max_seqno` does need one, and the chapter gets a correction.
@@ -199,6 +199,19 @@ This is what makes crash testing possible without pulling the power cord.
   - **The manifest is rotated only at open.** Size-based rotation comes when compaction makes edits frequent (M7).
   - **`Version` has 7 levels but only L0 is used** until compaction (M7). Deleted-file edits and reference-counted deletion are built and tested now, but only tests exercise them until M7.
   - **Table files are opened once per open and kept open** (one descriptor per live table). A table cache with a size limit is out of scope.
+
+**Milestone 6 additions** (decided while planning M6):
+- **Internal cursors** share one crate-internal trait, `InternalIterator`: `valid`, `key` (an encoded internal key), `value`, `seek_to_first`, `seek(target)` (first entry `>=` target by `compare_encoded`) and `next` (a no-op when not valid). `seek*` and `next` return `Result`; after an `Err` the position is unspecified and callers stop. Implementations: `MemIter` (memtable), `TableIter<T: Deref<Target = Table>>` (one table), `LevelIter` (one level ≥ 1, one table open at a time) and `MergingIter` (a k-way merge with a binary min-heap of child indices; ties broken by child index).
+- **Level invariant.** In every level ≥ 1, tables are sorted by `smallest` and don't overlap in internal-key order: `largest(i) < smallest(i+1)` by `compare_encoded`. The versions of one user key may span two adjacent tables. `ManifestState::apply` rejects an edit that breaks this with `Corruption`.
+- **`Version::get(user_key, snapshot)`**, first `Found` or `Deleted` wins: L0 newest first, skipping a table when `user_key` is outside `[user(smallest), user(largest)]`; then each level `1..7` by binary search for the first table with `largest >= (user_key, snapshot, Put)` in internal-key order, asking only that table if `user_key >= user(smallest)`. Never search by user key alone: a straddling key would pick the earlier table and miss the later one.
+- **`Db::iter(start, end)`** returns a `DbIter` (`Iterator<Item = Result<(Vec<u8>, Vec<u8>)>>`) over user keys. It takes `visible_seqno`, then the read state, as `get` does, and holds that `Arc<ReadState>` for its whole life. For each user key in order, the first entry with `seqno <= snapshot` decides: a `Put` gives a row, a `Delete` gives none, and older entries are skipped. `Included(k)` seeks to `(k, MAX_SEQNO, Put)`; `Excluded(k)` seeks to `(k, 0, Delete)` and skips `k`; iteration stops at the first user key past `end`. A reversed or empty range yields nothing. After an error it yields that error once, then `None`; after `Db::close`, `Err(Closed)` once, then `None`. `DbIter` is `Send` and reports `entries_examined()` and `sources()`.
+- **`Db::scan`** keeps its signature and collects `Db::iter`.
+- **Deviations in M6:**
+  - **Iteration is forward only.** No reverse scans.
+  - **No public snapshots yet.** An iterator sees the snapshot taken when it was created; `Db::snapshot()` comes with M8.
+  - **Level 1+ read paths run only in tests** until compaction (M7) creates those levels.
+  - **The memtable cursor re-seeks under the read lock on every step** (O(log n) per `next`, plus a copy of the key and value). A lock-free skiplist iterator would avoid both.
+  - **The public `TableIter` type becomes `TableIter<T>`.** `Table::iter` keeps working; `Table::iter_arc` returns a cursor that owns an `Arc<Table>`.
 
 ## 6. Testing strategy
 

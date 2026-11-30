@@ -21,6 +21,9 @@ mod coding;
 mod db;
 mod error;
 pub mod fs;
+// Used from Task 4 of milestone 6 (DbIter); allowed until then.
+#[allow(dead_code, unused_imports)]
+mod iter;
 pub mod key;
 mod memtable;
 mod options;

@@ -1,12 +1,14 @@
 //! [`Table`]: reads an SSTable written by [`TableBuilder`](super::TableBuilder).
 
-use std::ops::Bound;
+use std::ops::{Bound, Deref};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::block::{Block, BlockIter};
 use super::bloom::BloomFilter;
 use super::format::{BLOCK_TRAILER_LEN, BlockHandle, FOOTER_LEN, Footer, check_trailer};
 use crate::fs::RandomAccessFile;
+use crate::iter::InternalIterator;
 use crate::key::{InternalKey, MAX_SEQNO, SeqNo, ValueKind};
 use crate::memtable::{Lookup, ScanRow};
 use crate::{Error, Result};
@@ -77,12 +79,14 @@ impl Table {
 
     /// A cursor over every entry, in internal-key order. Starts not valid:
     /// call `seek_to_first` or `seek`.
-    pub fn iter(&self) -> TableIter<'_> {
-        TableIter {
-            table: self,
-            index: self.index.iter(),
-            data: None,
-        }
+    pub fn iter(&self) -> TableIter<&Table> {
+        TableIter::new(self)
+    }
+
+    /// Like [`iter`](Table::iter), but the cursor holds its own reference to
+    /// the table, so it can outlive this borrow (a scan keeps it alive).
+    pub fn iter_arc(self: &Arc<Table>) -> TableIter<Arc<Table>> {
+        TableIter::new(self.clone())
     }
 
     /// Number of data blocks (= index entries). Walks the index.
@@ -207,13 +211,25 @@ fn read_contents(
 
 /// A two-level cursor: the index iterator picks the data block, the data
 /// iterator walks inside it.
-pub struct TableIter<'a> {
-    table: &'a Table,
+///
+/// `T` is how the cursor holds its table: `&Table` for a short-lived cursor,
+/// `Arc<Table>` for one that a scan keeps after the borrow ends.
+pub struct TableIter<T: Deref<Target = Table>> {
+    table: T,
     index: BlockIter,
     data: Option<BlockIter>,
 }
 
-impl TableIter<'_> {
+impl<T: Deref<Target = Table>> TableIter<T> {
+    fn new(table: T) -> Self {
+        let index = table.index.iter();
+        TableIter {
+            table,
+            index,
+            data: None,
+        }
+    }
+
     pub fn valid(&self) -> bool {
         self.data.as_ref().is_some_and(BlockIter::valid)
     }
@@ -282,6 +298,32 @@ impl TableIter<'_> {
             }
         }
         Ok(())
+    }
+}
+
+impl<T: Deref<Target = Table> + Send> InternalIterator for TableIter<T> {
+    fn valid(&self) -> bool {
+        TableIter::valid(self)
+    }
+
+    fn key(&self) -> &[u8] {
+        TableIter::key(self)
+    }
+
+    fn value(&self) -> &[u8] {
+        TableIter::value(self)
+    }
+
+    fn seek_to_first(&mut self) -> Result<()> {
+        TableIter::seek_to_first(self)
+    }
+
+    fn seek(&mut self, target: &[u8]) -> Result<()> {
+        TableIter::seek(self, target)
+    }
+
+    fn next(&mut self) -> Result<()> {
+        TableIter::next(self)
     }
 }
 
@@ -356,6 +398,21 @@ mod tests {
                 ..Default::default()
             },
         )
+    }
+
+    #[test]
+    fn arc_iter_outlives_borrow() {
+        let entries = vec![(put(b"a", 1), b"1".to_vec()), (put(b"b", 2), b"2".to_vec())];
+        let t = Arc::new(build(&entries, TableOptions::default()));
+        let mut it = t.iter_arc();
+        drop(t); // the cursor's own reference keeps the table open
+        it.seek_to_first().unwrap();
+        let mut got = Vec::new();
+        while it.valid() {
+            got.push((it.key().to_vec(), it.value().to_vec()));
+            it.next().unwrap();
+        }
+        assert_eq!(got, entries);
     }
 
     #[test]

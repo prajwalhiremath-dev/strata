@@ -43,7 +43,7 @@ pub(crate) fn write_table(
     let meta = builder.finish()?;
     fs.sync_dir(dir)?;
     Ok(Arc::new(TableFile {
-        table: Table::open(fs.open_random(&path)?)?,
+        table: Arc::new(Table::open(fs.open_random(&path)?)?),
         meta: FileMeta {
             number,
             file_size: meta.file_size,

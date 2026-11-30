@@ -123,6 +123,20 @@ impl Memtable {
         out
     }
 
+    /// The first entry at or after `from` (`Unbounded`: the very first), in
+    /// internal-key order. Holds the read lock only for this one lookup
+    /// (what `MemIter` steps with).
+    pub(crate) fn first_at_or_after(
+        &self,
+        from: Bound<&InternalKey>,
+    ) -> Option<(InternalKey, Vec<u8>)> {
+        self.map
+            .read()
+            .range((from, Bound::Unbounded))
+            .next()
+            .map(|(k, v)| (k.clone(), v.clone()))
+    }
+
     /// Every version of every key, in internal-key order (what a flush
     /// writes to a table).
     pub(crate) fn entries(&self) -> Vec<(InternalKey, Vec<u8>)> {

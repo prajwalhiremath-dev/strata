@@ -197,7 +197,10 @@ fn open_listed_table(
             table.max_seqno()
         )));
     }
-    Ok(Arc::new(TableFile { table, meta }))
+    Ok(Arc::new(TableFile {
+        table: Arc::new(table),
+        meta,
+    }))
 }
 
 /// Create a new database's first manifest and `CURRENT`, and nothing else:
