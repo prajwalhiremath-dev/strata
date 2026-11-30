@@ -15,7 +15,9 @@ use std::sync::{Arc, Weak};
 use super::state::ManifestState;
 use super::{FileMeta, NUM_LEVELS, VersionEdit};
 use crate::Result;
-use crate::key::compare_encoded;
+use crate::iter::{InternalIterator, LevelIter};
+use crate::key::{InternalKey, MAX_SEQNO, SeqNo, ValueKind, compare_encoded, user_key};
+use crate::memtable::Lookup;
 use crate::sstable::Table;
 use crate::wal::WalWriter;
 
@@ -38,6 +40,58 @@ impl Version {
 
     pub(crate) fn table_numbers(&self) -> impl Iterator<Item = u64> + '_ {
         self.levels.iter().flatten().map(|t| t.meta.number)
+    }
+
+    /// The newest version of `user_key` visible at `snapshot` in this
+    /// version's tables. First `Found` or `Deleted` wins.
+    ///
+    /// - **L0**, newest first. Tables may overlap, so each is a candidate,
+    ///   but one whose user-key range can't hold the key is skipped
+    ///   without a read.
+    /// - **Each deeper level** holds disjoint tables sorted by key, so one
+    ///   binary search finds the only candidate: the first table whose
+    ///   `largest` is `>=` the lookup key `(user_key, snapshot, Put)` **in
+    ///   internal-key order**. Searching by user key alone would be wrong
+    ///   when a key's versions span two tables: it would pick the earlier
+    ///   table even when the visible version is in the later one.
+    #[allow(dead_code)] // used from milestone 6 Task 4 (Db::get)
+    pub(crate) fn get(&self, key: &[u8], snapshot: SeqNo) -> Result<Lookup> {
+        for t in &self.levels[0] {
+            if key < user_key(&t.meta.smallest) || key > user_key(&t.meta.largest) {
+                continue;
+            }
+            match t.table.get(key, snapshot)? {
+                Lookup::NotFound => {}
+                decided => return Ok(decided),
+            }
+        }
+        let lookup = InternalKey::new(key, snapshot.min(MAX_SEQNO), ValueKind::Put).encode();
+        for files in &self.levels[1..] {
+            let i = files.partition_point(|t| compare_encoded(&t.meta.largest, &lookup).is_lt());
+            let Some(t) = files.get(i) else { continue };
+            if key < user_key(&t.meta.smallest) {
+                continue; // the key falls in the gap before this table
+            }
+            match t.table.get(key, snapshot)? {
+                Lookup::NotFound => {}
+                decided => return Ok(decided),
+            }
+        }
+        Ok(Lookup::NotFound)
+    }
+
+    /// Cursors over every table: one per L0 table (newest first), then one
+    /// [`LevelIter`] per non-empty deeper level.
+    #[allow(dead_code)] // used from milestone 6 Task 4 (DbIter)
+    pub(crate) fn iterators(&self) -> Vec<Box<dyn InternalIterator>> {
+        let mut out: Vec<Box<dyn InternalIterator>> = self.levels[0]
+            .iter()
+            .map(|t| Box::new(t.table.iter_arc()) as Box<dyn InternalIterator>)
+            .collect();
+        for files in self.levels[1..].iter().filter(|f| !f.is_empty()) {
+            out.push(Box::new(LevelIter::new(files.clone())));
+        }
+        out
     }
 
     /// A new version: this one, minus `edit`'s deletions, plus its additions.
@@ -156,14 +210,71 @@ impl VersionSet {
     }
 }
 
+/// Builds versions by hand on a `SimFs`, for tests of the read paths
+/// before compaction can create deeper levels.
+#[cfg(test)]
+pub(crate) mod testutil {
+    use super::*;
+    use crate::fs::{FileSystem, SimFs};
+    use crate::sstable::{TableBuilder, TableOptions};
+    use std::path::Path;
+
+    /// Write table `#number` from `entries` (sorted encoded internal keys)
+    /// and open it. No bloom filter, so tests can count block reads that a
+    /// filter would otherwise hide.
+    pub(crate) fn build_table(
+        fs: &SimFs,
+        number: u64,
+        entries: &[(Vec<u8>, Vec<u8>)],
+    ) -> Arc<TableFile> {
+        let dir = Path::new("/levels");
+        fs.create_dir_all(dir).unwrap();
+        let path = dir.join(format!("{number:06}.sst"));
+        let opts = TableOptions {
+            bloom_bits_per_key: 0,
+            ..Default::default()
+        };
+        let mut b = TableBuilder::new(fs.create(&path).unwrap(), opts).unwrap();
+        for (k, v) in entries {
+            b.add(k, v).unwrap();
+        }
+        let meta = b.finish().unwrap();
+        Arc::new(TableFile {
+            meta: FileMeta {
+                number,
+                file_size: meta.file_size,
+                smallest: meta.smallest,
+                largest: meta.largest,
+            },
+            table: Arc::new(Table::open(fs.open_random(&path).unwrap()).unwrap()),
+        })
+    }
+
+    /// A version holding `levels[l]` at level `l`, checked against the
+    /// manifest's rules (so an overlapping L1+ in a test is a test bug).
+    pub(crate) fn version_of(levels: Vec<Vec<Arc<TableFile>>>) -> Version {
+        let edit = VersionEdit {
+            new_files: levels
+                .iter()
+                .enumerate()
+                .flat_map(|(l, files)| files.iter().map(move |t| (l, t.meta.clone())))
+                .collect(),
+            ..Default::default()
+        };
+        ManifestState::default()
+            .apply(&edit)
+            .expect("the levels obey the manifest's rules");
+        let added: Vec<_> = levels.into_iter().flatten().collect();
+        Version::default().apply(&edit, &added)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::manifest::{create_manifest, delete_obsolete_files, read_manifest};
     use super::*;
     use crate::db::files::{manifest_name, table_name};
     use crate::fs::{FileSystem, SimFs};
-    use crate::key::{InternalKey, MAX_SEQNO, ValueKind};
-    use crate::memtable::Lookup;
     use crate::sstable::{TableBuilder, TableOptions};
     use std::path::Path;
 
@@ -300,6 +411,102 @@ mod tests {
             "now it goes"
         );
         assert!(fs.file_len(&dir().join(table_name(3))).is_some());
+    }
+
+    use super::testutil::{build_table, version_of};
+    use crate::key::ValueKind::{Delete, Put};
+
+    fn e(user: &[u8], seq: u64, kind: ValueKind) -> (Vec<u8>, Vec<u8>) {
+        let value = match kind {
+            Put => format!("{}@{seq}", String::from_utf8_lossy(user)).into_bytes(),
+            Delete => vec![],
+        };
+        (InternalKey::new(user, seq, kind).encode(), value)
+    }
+
+    fn found(user: &str, seq: u64) -> Lookup {
+        Lookup::Found(format!("{user}@{seq}").into_bytes())
+    }
+
+    fn reads(t: &TableFile) -> u64 {
+        t.table.data_block_reads()
+    }
+
+    #[test]
+    fn get_l0_range_skip() {
+        let fs = SimFs::new();
+        let t = build_table(&fs, 1, &[e(b"m", 1, Put), e(b"p", 2, Put)]);
+        let v = version_of(vec![vec![t.clone()]]);
+        assert_eq!(v.get(b"a", MAX_SEQNO).unwrap(), Lookup::NotFound);
+        assert_eq!(v.get(b"z", MAX_SEQNO).unwrap(), Lookup::NotFound);
+        assert_eq!(reads(&t), 0, "keys outside the range read nothing");
+        assert_eq!(v.get(b"m", MAX_SEQNO).unwrap(), found("m", 1));
+        assert_eq!(reads(&t), 1);
+    }
+
+    #[test]
+    fn get_l1_binary_search() {
+        let fs = SimFs::new();
+        // Table i holds "k{i}0" and "k{i}5".
+        let tables: Vec<_> = (0..10u64)
+            .map(|i| {
+                let a = format!("k{i}0");
+                let b = format!("k{i}5");
+                build_table(
+                    &fs,
+                    i + 1,
+                    &[e(a.as_bytes(), 1, Put), e(b.as_bytes(), 1, Put)],
+                )
+            })
+            .collect();
+        let v = version_of(vec![vec![], tables.clone()]);
+        assert_eq!(v.get(b"k65", MAX_SEQNO).unwrap(), found("k65", 1));
+        for (i, t) in tables.iter().enumerate() {
+            assert_eq!(reads(t), u64::from(i == 6), "table {i}");
+        }
+        // Between tables 3 and 4: the search picks table 4, whose range
+        // starts later, so nothing is read.
+        assert_eq!(v.get(b"k37", MAX_SEQNO).unwrap(), Lookup::NotFound);
+        assert_eq!(v.get(b"a", MAX_SEQNO).unwrap(), Lookup::NotFound);
+        assert_eq!(v.get(b"z", MAX_SEQNO).unwrap(), Lookup::NotFound);
+        let total: u64 = tables.iter().map(|t| reads(t)).sum();
+        assert_eq!(total, 1, "only the first lookup read a block");
+    }
+
+    #[test]
+    fn get_straddling_key() {
+        for k5 in [Put, Delete] {
+            let fs = SimFs::new();
+            let a = build_table(&fs, 1, &[e(b"a", 3, Put), e(b"k", 9, Put), e(b"k", 7, Put)]);
+            let b = build_table(&fs, 2, &[e(b"k", 5, k5), e(b"k", 2, Put), e(b"z", 1, Put)]);
+            let v = version_of(vec![vec![], vec![a, b]]);
+            assert_eq!(v.get(b"k", 10).unwrap(), found("k", 9));
+            assert_eq!(v.get(b"k", 8).unwrap(), found("k", 7));
+            let at6 = match k5 {
+                Put => found("k", 5),
+                Delete => Lookup::Deleted,
+            };
+            assert_eq!(v.get(b"k", 6).unwrap(), at6, "k@5 lives in the later table");
+            assert_eq!(v.get(b"k", 3).unwrap(), found("k", 2));
+            assert_eq!(v.get(b"k", 1).unwrap(), Lookup::NotFound);
+        }
+    }
+
+    #[test]
+    fn get_level_order() {
+        let fs = SimFs::new();
+        let l0 = build_table(&fs, 3, &[e(b"k", 30, Put)]);
+        let l1 = build_table(&fs, 2, &[e(b"k", 20, Put)]);
+        let l2 = build_table(&fs, 1, &[e(b"k", 10, Put)]);
+        let v = version_of(vec![vec![l0], vec![l1.clone()], vec![l2.clone()]]);
+        assert_eq!(v.get(b"k", MAX_SEQNO).unwrap(), found("k", 30));
+        assert_eq!(v.get(b"k", 25).unwrap(), found("k", 20));
+        assert_eq!(v.get(b"k", 15).unwrap(), found("k", 10));
+
+        let tomb = build_table(&fs, 4, &[e(b"k", 40, Delete)]);
+        let v = version_of(vec![vec![tomb], vec![l1], vec![l2]]);
+        assert_eq!(v.get(b"k", MAX_SEQNO).unwrap(), Lookup::Deleted);
+        assert_eq!(v.get(b"k", 39).unwrap(), found("k", 20));
     }
 
     #[test]

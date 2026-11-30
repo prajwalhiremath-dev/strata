@@ -118,6 +118,13 @@ fn split(buf: &[u8]) -> Result<(&[u8], u64)> {
     Ok((user_key, u64::from_le_bytes(t.try_into().expect("8 bytes"))))
 }
 
+/// The user-key part of an encoded internal key (empty if it is too short
+/// to hold a trailer).
+#[allow(dead_code)] // used from milestone 6 Task 4 (via Version::get)
+pub(crate) fn user_key(encoded: &[u8]) -> &[u8] {
+    &encoded[..encoded.len().saturating_sub(TRAILER_LEN)]
+}
+
 /// Compare two *encoded* internal keys without decoding (no allocation).
 /// Must agree with `InternalKey::cmp`; the property test below checks this.
 ///

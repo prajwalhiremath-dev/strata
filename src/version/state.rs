@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use super::{FileMeta, NUM_LEVELS, VersionEdit};
 use crate::db::files::MAX_FILE_NUMBER;
-use crate::key::{MAX_SEQNO, SeqNo};
+use crate::key::{MAX_SEQNO, SeqNo, compare_encoded};
 use crate::{Error, Result};
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -43,6 +43,7 @@ impl ManifestState {
             }
             next.levels[*level].insert(meta.number, meta.clone());
         }
+        next.check_levels_disjoint()?;
         for (slot, value) in [
             (&mut next.log_number, edit.log_number),
             (&mut next.next_file_number, edit.next_file_number),
@@ -53,6 +54,27 @@ impl ManifestState {
             }
         }
         *self = next;
+        Ok(())
+    }
+
+    /// Levels 1 and deeper must not overlap in internal-key order: sorted by
+    /// `smallest`, each table's `largest` sorts before the next `smallest`.
+    /// One user key's versions may still span two adjacent tables. Reads
+    /// binary-search these levels (chapter 06), which is only correct if
+    /// this holds.
+    fn check_levels_disjoint(&self) -> Result<()> {
+        for (level, files) in self.levels.iter().enumerate().skip(1) {
+            let mut sorted: Vec<&FileMeta> = files.values().collect();
+            sorted.sort_by(|a, b| compare_encoded(&a.smallest, &b.smallest));
+            for pair in sorted.windows(2) {
+                if compare_encoded(&pair[0].largest, &pair[1].smallest).is_ge() {
+                    return Err(corrupt(format!(
+                        "L{level} tables #{} and #{} overlap",
+                        pair[0].number, pair[1].number
+                    )));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -161,6 +183,81 @@ mod tests {
         mv.new_files.push((1, meta(4)));
         s.apply(&mv).unwrap();
         assert!(s.levels[0].is_empty() && s.levels[1].contains_key(&4));
+    }
+
+    fn ranged(number: u64, lo: (&[u8], u64), hi: (&[u8], u64)) -> FileMeta {
+        FileMeta {
+            number,
+            file_size: 100,
+            smallest: InternalKey::new(lo.0, lo.1, ValueKind::Put).encode(),
+            largest: InternalKey::new(hi.0, hi.1, ValueKind::Put).encode(),
+        }
+    }
+
+    fn add_meta(level: usize, m: FileMeta) -> VersionEdit {
+        VersionEdit {
+            new_files: vec![(level, m)],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn rejects_overlapping_l1() {
+        let mut s = ManifestState::default();
+        s.apply(&add_meta(1, ranged(1, (b"a", 5), (b"f", 5))))
+            .unwrap();
+        let before = s.clone();
+        for (lo, hi) in [
+            ((b"e" as &[u8], 5), (b"k" as &[u8], 5)), // starts inside
+            ((b"0", 5), (b"b", 5)),                   // ends inside
+            ((b"0", 5), (b"z", 5)),                   // covers it
+            ((b"f", 5), (b"g", 5)),                   // shares its largest key
+        ] {
+            let err = s.apply(&add_meta(1, ranged(2, lo, hi)));
+            assert!(is_corrupt(err), "{lo:?}..{hi:?}");
+            assert_eq!(s, before, "state unchanged");
+        }
+        // Two overlapping tables added by one edit are caught too.
+        let mut two = add_meta(2, ranged(3, (b"a", 5), (b"m", 5)));
+        two.new_files.push((2, ranged(4, (b"c", 5), (b"d", 5))));
+        assert!(is_corrupt(s.apply(&two)));
+        assert_eq!(s, before);
+    }
+
+    #[test]
+    fn allows_adjacent_l1_and_any_l0() {
+        let mut s = ManifestState::default();
+        s.apply(&add_meta(1, ranged(1, (b"a", 5), (b"f", 5))))
+            .unwrap();
+        s.apply(&add_meta(1, ranged(2, (b"g", 5), (b"k", 5))))
+            .unwrap();
+        s.apply(&add_meta(1, ranged(3, (b"0", 5), (b"1", 5))))
+            .unwrap();
+        s.apply(&add_meta(0, ranged(4, (b"a", 5), (b"z", 5))))
+            .unwrap();
+        s.apply(&add_meta(0, ranged(5, (b"a", 6), (b"z", 6))))
+            .unwrap();
+        assert_eq!(s.levels[1].len(), 3);
+        assert_eq!(s.levels[0].len(), 2);
+    }
+
+    #[test]
+    fn straddling_user_key_is_allowed() {
+        // A ends at k@7 and B starts at k@5: k@7 sorts before k@5, so the
+        // tables don't overlap in internal-key order.
+        let mut s = ManifestState::default();
+        s.apply(&add_meta(1, ranged(1, (b"a", 3), (b"k", 7))))
+            .unwrap();
+        s.apply(&add_meta(1, ranged(2, (b"k", 5), (b"z", 1))))
+            .unwrap();
+        assert_eq!(s.levels[1].len(), 2);
+        // The other way round they would overlap.
+        let mut t = ManifestState::default();
+        t.apply(&add_meta(1, ranged(1, (b"a", 3), (b"k", 5))))
+            .unwrap();
+        assert!(is_corrupt(
+            t.apply(&add_meta(1, ranged(2, (b"k", 7), (b"z", 1))))
+        ));
     }
 
     #[test]
