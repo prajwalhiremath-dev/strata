@@ -125,6 +125,11 @@ fn commit(
         ..Default::default()
     };
     let version = w.versions.log_and_apply(edit, added.to_vec())?;
+    w.versions.rotate_if_needed(
+        inner.fs.as_ref(),
+        &inner.dir,
+        inner.options.max_manifest_size,
+    )?;
     {
         let mut state = inner.state.write();
         *state = Arc::new(ReadState {

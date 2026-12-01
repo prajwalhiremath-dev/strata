@@ -8,6 +8,8 @@ pub(crate) struct WalWriter {
     file: Box<dyn WritableFile>,
     /// Bytes already used in the current block.
     block_offset: usize,
+    /// Bytes appended to the file so far.
+    len: u64,
 }
 
 impl WalWriter {
@@ -16,6 +18,7 @@ impl WalWriter {
         WalWriter {
             file,
             block_offset: 0,
+            len: 0,
         }
     }
 
@@ -60,7 +63,13 @@ impl WalWriter {
         self.file.append(&out)?;
         // Only advance our position once the bytes were accepted.
         self.block_offset = offset;
+        self.len += out.len() as u64;
         Ok(())
+    }
+
+    /// Bytes appended to the file so far (records, headers and padding).
+    pub(crate) fn len(&self) -> u64 {
+        self.len
     }
 
     /// Make every record appended so far durable.

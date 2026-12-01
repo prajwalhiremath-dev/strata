@@ -323,3 +323,140 @@ fn listed_table_newer_than_manifest_is_corruption() {
     let msg = corruption_message(open(&fs));
     assert!(msg.contains("last sequence"), "{msg}");
 }
+
+/// Small memtable, compaction on with tiny levels, and a 512-byte manifest
+/// limit: a handful of flushes and compactions fill it.
+fn rotating() -> Options {
+    Options {
+        memtable_size: 1024,
+        max_manifest_size: 512,
+        compaction: strata::CompactionOptions {
+            l0_trigger: 2,
+            level1_size: 4096,
+            level_multiplier: 2,
+            table_target_size: 1024,
+            ..Default::default()
+        },
+        ..Options::default()
+    }
+}
+
+fn open_rotating(fs: &SimFs) -> strata::Result<Db> {
+    Db::open_with_fs(DIR, rotating(), Arc::new(fs.clone()))
+}
+
+fn put_round(db: &Db, round: u32) {
+    for i in 0..40u32 {
+        db.put(
+            format!("key{i:03}").as_bytes(),
+            format!("r{round}").as_bytes(),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn manifest_rotates_by_size() {
+    let fs = SimFs::new();
+    let db = open_rotating(&fs).unwrap();
+    let mut seen = BTreeSet::new();
+    for round in 0..60 {
+        put_round(&db, round);
+        db.flush().unwrap();
+        let manifests = with_suffix(&fs, "")
+            .into_iter()
+            .filter(|n| n.starts_with("MANIFEST-"))
+            .collect::<Vec<_>>();
+        assert_eq!(manifests, vec![current_manifest(&fs)], "round {round}");
+        seen.insert(current_manifest(&fs));
+    }
+    assert!(seen.len() > 2, "rotated only {} times", seen.len() - 1);
+    let expected = all(&db);
+    let levels = db.stats().levels;
+    close(db);
+    let db = open_rotating(&fs).unwrap();
+    assert_eq!(all(&db), expected);
+    assert_eq!(db.stats().levels, levels);
+}
+
+#[test]
+fn rotated_manifest_is_one_snapshot() {
+    let fs = SimFs::new();
+    // No compaction: the rotating flush is then the last edit, and the
+    // new manifest holds only its snapshot.
+    let mut o = rotating();
+    o.compaction.auto = false;
+    let db = Db::open_with_fs(DIR, o, Arc::new(fs.clone())).unwrap();
+    let first = current_manifest(&fs);
+    let mut round = 0;
+    while current_manifest(&fs) == first {
+        put_round(&db, round);
+        db.flush().unwrap();
+        round += 1;
+        assert!(round < 100, "never rotated");
+    }
+    let edits = read_manifest(&fs, &path(&current_manifest(&fs))).unwrap();
+    assert_eq!(edits.len(), 1, "a fresh manifest holds one snapshot edit");
+    let e = &edits[0];
+    assert!(e.log_number.is_some() && e.next_file_number.is_some() && e.last_sequence.is_some());
+    assert!(e.deleted_files.is_empty());
+    let tables: usize = db.stats().levels.iter().map(|l| l.tables).sum();
+    assert_eq!(e.new_files.len(), tables);
+    assert!(
+        number(&current_manifest(&fs)) < e.next_file_number,
+        "the snapshot's counter is past the manifest's own number"
+    );
+}
+
+/// Flushes until the next one rotates the manifest; returns how many.
+fn flushes_before_rotation() -> u32 {
+    let fs = SimFs::new();
+    let db = open_rotating(&fs).unwrap();
+    let first = current_manifest(&fs);
+    for round in 0..100 {
+        put_round(&db, round);
+        db.flush().unwrap();
+        if current_manifest(&fs) != first {
+            return round;
+        }
+    }
+    panic!("the manifest never rotated")
+}
+
+#[test]
+fn crash_at_every_step_of_a_rotation() {
+    let k = flushes_before_rotation();
+    for n in 0.. {
+        assert!(n < 10_000, "rotation never finished");
+        let crashes: [&dyn Fn(&SimFs); 3] = [
+            &|fs| fs.crash(),
+            &|fs| fs.crash_reordered(n as u64),
+            &|fs| fs.crash_reordered(n as u64 + 1000),
+        ];
+        let mut finished = false;
+        for crash in crashes {
+            let fs = SimFs::new();
+            let db = open_rotating(&fs).unwrap();
+            for round in 0..k {
+                put_round(&db, round);
+                db.flush().unwrap();
+            }
+            let before = current_manifest(&fs);
+            put_round(&db, k);
+            let expected = all(&db);
+            fs.kill_after(n);
+            finished = db.flush().is_ok();
+            if finished {
+                assert_ne!(current_manifest(&fs), before, "this flush rotates");
+            }
+            crash(&fs);
+            drop(db);
+            let db =
+                open_rotating(&fs).unwrap_or_else(|e| panic!("step {n}: reopen failed: {e:?}"));
+            assert_eq!(all(&db), expected, "after dying at step {n} of a rotation");
+        }
+        if finished {
+            break;
+        }
+    }
+}

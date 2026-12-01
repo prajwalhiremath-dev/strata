@@ -12,9 +12,13 @@
 use std::collections::BTreeSet;
 use std::sync::{Arc, Weak};
 
+use std::path::Path;
+
+use super::manifest::{create_manifest, write_current};
 use super::state::ManifestState;
 use super::{FileMeta, NUM_LEVELS, VersionEdit};
 use crate::Result;
+use crate::fs::FileSystem;
 use crate::iter::{InternalIterator, LevelIter};
 use crate::key::{InternalKey, MAX_SEQNO, SeqNo, ValueKind, compare_encoded, user_key};
 use crate::memtable::Lookup;
@@ -210,6 +214,36 @@ impl VersionSet {
         self.held.push(Arc::downgrade(&version));
         self.current = version.clone();
         Ok(version)
+    }
+
+    /// Once the manifest has reached `max_size` bytes, start a new one:
+    ///
+    /// 1. allocate its number;
+    /// 2. write `MANIFEST-{n}` holding one edit, a snapshot of the whole
+    ///    state, and sync it;
+    /// 3. point `CURRENT` at it ([`write_current`]: its directory sync
+    ///    makes the new manifest's name durable before the rename);
+    /// 4. append later edits to it.
+    ///
+    /// The old manifest is obsolete from step 3 and the next
+    /// `delete_obsolete_files` removes it. A crash before step 3 leaves the
+    /// old manifest current, complete, and the new one an orphan. A failure
+    /// must poison: `CURRENT` may already name the new manifest.
+    pub(crate) fn rotate_if_needed(
+        &mut self,
+        fs: &dyn FileSystem,
+        dir: &Path,
+        max_size: u64,
+    ) -> Result<()> {
+        if self.manifest.len() < max_size {
+            return Ok(());
+        }
+        let number = self.new_file_number();
+        let manifest = create_manifest(fs, dir, number, &self.state.snapshot())?;
+        write_current(fs, dir, number)?;
+        self.manifest = manifest;
+        self.manifest_number = number;
+        Ok(())
     }
 
     /// Numbers of every table in the current version or in any older

@@ -116,6 +116,8 @@ fn flush_steps(inner: &DbInner, w: &mut Writer) -> Result<()> {
         ..Default::default()
     };
     let version = w.versions.log_and_apply(edit, vec![table])?;
+    w.versions
+        .rotate_if_needed(fs, dir, inner.options.max_manifest_size)?;
 
     {
         let mut state = inner.state.write();
