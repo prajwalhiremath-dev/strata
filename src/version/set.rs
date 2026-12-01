@@ -86,6 +86,20 @@ impl Version {
         Ok(Lookup::NotFound)
     }
 
+    /// True when no level deeper than `output_level` has a table whose
+    /// user-key range holds `user_key`: a tombstone written to
+    /// `output_level` would have nothing left to hide.
+    pub(crate) fn is_base_level_for(&self, user_key: &[u8], output_level: usize) -> bool {
+        self.levels
+            .iter()
+            .skip(output_level + 1)
+            .flatten()
+            .all(|t| {
+                user_key < crate::key::user_key(&t.meta.smallest)
+                    || user_key > crate::key::user_key(&t.meta.largest)
+            })
+    }
+
     /// Cursors over every table: one per L0 table (newest first), then one
     /// [`LevelIter`] per non-empty deeper level.
     pub(crate) fn iterators(&self) -> Vec<Box<dyn InternalIterator>> {

@@ -4,6 +4,7 @@
 //! reader can see are dropped on the way.
 
 pub(crate) mod pick;
+pub(crate) mod run;
 
 use std::sync::Arc;
 
