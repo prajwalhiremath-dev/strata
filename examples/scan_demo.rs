@@ -34,6 +34,13 @@ fn open(dir: &Path) -> strata::Result<Db> {
         Options {
             memtable_size: 1 << 20,
             sync: SyncPolicy::Never,
+            // Chapter 06 measures what piles up *without* compaction, so
+            // its numbers still reproduce. compaction_demo (chapter 07)
+            // runs the same workload with it.
+            compaction: strata::CompactionOptions {
+                auto: false,
+                ..Default::default()
+            },
             ..Options::default()
         },
     )

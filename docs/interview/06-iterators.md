@@ -44,6 +44,8 @@ Two parts: a **seqno** and the **set of sources**.
 
 The order of the two loads matters: **seqno first, then sources**. Data only moves from newer sources to older ones, so anything at or below the seqno is in the state you load afterwards. The other order can pair a new seqno with an old state that doesn't contain it.
 
+*Since milestone 7:* once compaction **drops** shadowed versions, "seqno first" isn't enough either. Load both while holding the lock that installing a new state needs, so neither can change in between (interview notes 07, question 7).
+
 A memtable cursor that's allowed to see later inserts is fine, because the snapshot filter hides them.
 
 ---

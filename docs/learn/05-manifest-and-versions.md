@@ -187,6 +187,8 @@ The `VersionSet` (owned by the writer) keeps a `Weak` reference to every version
 
 > **Changed in milestone 6:** readers now hold a version for a long time. A `DbIter` keeps the read state, and so the version, from creation until it's dropped, which is exactly the reader this mechanism protects (chapter 06 §3.6). Versions also gained `get` and `iterators`, and levels 1 and deeper must not overlap: `ManifestState::apply` rejects an edit that would break that (chapter 06 §3.8).
 
+> **Changed in milestone 7:** compaction uses all of this for real. It fills levels 1–6, its manifest edits delete tables (inputs) as well as add them, and reference-held deletion now keeps an open iterator's tables alive while compaction replaces them. The manifest also rotates by size: once it reaches `max_manifest_size` (4 MiB), the next edit starts a new manifest holding one snapshot, with the same `CURRENT` replacement as at open. Chapter 07 §3.5 and §3.8.
+
 ### 3.9 A new database, and a lost `CURRENT`
 
 With no `CURRENT`, there are two possibilities:
@@ -275,8 +277,8 @@ The first version of `file_numbers_never_reused` **passed without that rule**. I
 | Tables lose milestone 4's temp-name-then-rename step | the manifest edit is the commit point now | (permanent) |
 | Milestone 4's replay-skip invariant is replaced by `log_number` | the manifest says it directly | (permanent) |
 | Milestone 4 directories are refused ("CURRENT is missing") | no migration for a learning project's pre-release format | (permanent) |
-| The manifest is rotated only at open; each flush adds 56 bytes | edits are rare until compaction | M7 (size-based rotation) |
-| Versions have 7 levels but only L0 is used; reference-held deletion runs only in tests | nothing deletes live tables until compaction | M7 |
+| The manifest is rotated only at open; each flush adds 56 bytes | edits are rare until compaction | M7 (size-based rotation): **done**, chapter 07 §3.8 |
+| Versions have 7 levels but only L0 is used; reference-held deletion runs only in tests | nothing deletes live tables until compaction | M7: **done**, chapter 07 |
 | Every live table stays open, one descriptor each | there's no table cache | out of scope |
 | Logs keep the last-block blind spot (§3.7) | the manifest's rule doesn't hold for logs | deferred |
 

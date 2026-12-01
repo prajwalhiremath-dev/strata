@@ -146,6 +146,8 @@ That last point is milestone 5's reference-held deletion doing real work. The ve
 
 `snapshot_is_fixed_at_creation` creates an iterator, then overwrites `a`, deletes `b`, inserts `bb`, flushes, and puts `d`. The iterator returns exactly `a = 1, b = 1, c = 1`. `iterator_survives_many_flushes` does 20 writes between every row of a 1,000-row scan, over 20,000 writes and several flushes, and gets the original 1,000 rows.
 
+> **Changed in milestone 7:** `read_view` no longer loads the seqno and then the state as two separate steps: it loads both under the state's read lock, because compaction deletes versions and broke the argument behind the old order (chapter 07 §3.7). Iterators now also survive compactions, not just flushes (`iterator_survives_compaction`). `iterator_survives_many_flushes` runs with compaction off, because it counts tables as flushes.
+
 ### 3.7 Errors, and closing
 
 - **An error is yielded once, then `None`.** If the cursor fails while moving on from a row, that row has already been returned; the error comes with the next call. `DbIter` steps lazily for this reason: it advances past a row at the start of the next `next`, not right after returning it.
@@ -239,13 +241,15 @@ That something is **compaction** (milestone 7): when it merges tables into a lev
 - **Binary-search deeper levels by user key.** Wrong when a key straddles two tables (§3.9).
 - **Forbid a key's versions from straddling tables** (make compaction cut only between user keys). That makes the search by user key correct, but a key with very many versions would then force one huge table. LevelDB allows the straddle and searches in internal-key order, as strata does.
 
+  > **Changed in milestone 7:** strata's compaction does cut its outputs only between user keys (chapter 07 §3.4). With no user-held snapshots, a merge keeps one version per key, so no key's versions can pile up in one table. Reads and the manifest still allow straddles, and still search in internal-key order.
+
 **Deviations from the original design**, each with the milestone that addresses it:
 
 | deviation | why for now | fixed in |
 |---|---|---|
 | Iteration is forward only; no reverse scans | nothing in strata's plan needs them yet | not planned |
 | No public snapshots; an iterator uses the snapshot from when it was created | the read path supports it; the API comes with group commit | M8 (`Db::snapshot()`) |
-| Level 1+ read paths run only in tests | nothing creates those levels until compaction | M7 (compaction) |
+| Level 1+ read paths run only in tests | nothing creates those levels until compaction | M7 (compaction): **done**, chapter 07 |
 | The memtable cursor re-seeks under the read lock on every step | safe Rust over a `BTreeMap`; no long lock holds | a lock-free memtable, if M10's benchmarks call for it |
 | The public `TableIter` type becomes `TableIter<T>`; `scan` still returns a `Vec` | `table.iter()` keeps working; `scan` is a convenience over `iter` | (permanent) |
 

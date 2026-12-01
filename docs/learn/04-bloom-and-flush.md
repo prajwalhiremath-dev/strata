@@ -199,6 +199,8 @@ for source in [mem, imm, tables newest-first] {
 
 - **`Deleted` stops the search.** A tombstone in a newer source hides every older version. `tombstone_hides_flushed_value` pins this, including after the tombstone itself has been flushed into a newer table.
 - **The order of the two loads matters.** If the state were cloned first, a flush could rotate in a new memtable, a writer could put seqno `s` into it and publish `s`, and the reader would then search the *old* state with snapshot `s`. The old state doesn't contain `s`. Loading the seqno first is safe, because data only moves from newer sources to older ones, and `imm` stays in the state until its table is published. `reader_during_flushes` hammers this: one thread reads 100 keys in a loop while another thread's writes cause dozens of flushes.
+
+> **Changed in milestone 7:** "data only moves from newer sources to older ones" stopped being true once compaction began **dropping** versions a newer one shadows. A reader could load seqno 8, then a state in which compaction had already removed the `k@5` it needed. `read_view` now loads both while holding the state's read lock, so no new state can be installed in between. Chapter 07 §3.7 walks through the race and the fix.
 - **`scan` merges.** It collects each source's rows, then keeps the first one per user key (sources are newest first and hold disjoint seqno ranges). Tombstones take part in the merge and are dropped only afterwards. Otherwise an older table's value would reappear from under a newer delete.
 
 > **Changed in milestone 6:** `scan` no longer collects per source. It drains the streaming `Db::iter`, which merges every source's cursor with a heap and applies the same two rules (newest visible version decides; tombstones count before they're hidden) one key at a time. The order of the two loads above is unchanged, and an iterator now holds its read state for its whole life. Chapter 06 §3.5–3.6.
@@ -268,7 +270,7 @@ Which tables are live? For now, **every `{n}.sst` in the directory**. That works
 |---|---|---|
 | The flush runs on the writer's thread; a write that triggers it waits | simplest correct version; makes every crash point testable | M8 (background flush, with group commit) |
 | `scan` collects every source's results into memory, then merges | correct and simple | M6 (streaming merging iterators): **done**, chapter 06 |
-| L0 grows without bound; every read checks every table, and each table is an open file (on macOS the default shell limit is 256 descriptors: check with `ulimit -n`) | no compaction yet | M7 (compaction) |
+| L0 grows without bound; every read checks every table, and each table is an open file (on macOS the default shell limit is 256 descriptors: check with `ulimit -n`) | no compaction yet | M7 (compaction): **done**, chapter 07 |
 | The directory listing decides which tables are live | enough for adding one file at a time | M5 (manifest) |
 | The footer grew from 48 to 56 bytes; format version 2 | `max_seqno` had nowhere else to go | (permanent) |
 
@@ -316,5 +318,5 @@ Which tables are live? For now, **every `{n}.sst` in the directory**. That works
 - Why did milestone 4 write a table under a temporary name and rename it? Why sync the directory after the rename? (And why could milestone 5 drop the rename?)
 - What was the replay skip invariant, and what replaced it in milestone 5?
 - Why does each table's footer record `max_seqno`?
-- Why must a reader load `visible_seqno` before cloning the read state?
+- Why must a reader load `visible_seqno` before cloning the read state? (And why, since milestone 7, isn't that order enough on its own? Chapter 07 §3.7.)
 - Why does `scan` drop tombstones only *after* merging the sources?
