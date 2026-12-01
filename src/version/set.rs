@@ -34,13 +34,11 @@ pub(crate) struct Version {
 }
 
 impl Version {
-    #[allow(dead_code)] // TEMP(M7 Task 3): used once compaction is wired in
     pub(crate) fn files(&self, level: usize) -> &[Arc<TableFile>] {
         &self.levels[level]
     }
 
     /// Total file size of `level`'s tables.
-    #[allow(dead_code)] // TEMP(M7 Task 3): used once compaction is wired in
     pub(crate) fn level_bytes(&self, level: usize) -> u64 {
         self.levels[level].iter().map(|t| t.meta.file_size).sum()
     }

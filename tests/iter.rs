@@ -96,6 +96,12 @@ fn iterator_survives_many_flushes() {
         &fs,
         Options {
             memtable_size: 64 * 1024,
+            // Counts tables as flushes; compaction would merge them.
+            // `iterator_survives_compaction` covers compactions.
+            compaction: strata::CompactionOptions {
+                auto: false,
+                ..Default::default()
+            },
             ..Options::default()
         },
     );

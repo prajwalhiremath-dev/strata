@@ -104,7 +104,6 @@ impl CompactionOptions {
         Ok(())
     }
 
-    #[allow(dead_code)] // TEMP(M7 Task 3): used once compaction is wired in
     /// Target size in bytes of level `level >= 1` (saturating).
     pub(crate) fn target(&self, level: usize) -> u64 {
         let mut t = self.level1_size;

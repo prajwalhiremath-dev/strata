@@ -7,7 +7,8 @@
 //!
 //! Milestone 2 added Reopen and Crash, milestone 4 Flush and a tiny memtable
 //! (so writes flush to tables constantly), milestone 6 iterators that stay
-//! open across writes and flushes; later milestones add more (Snapshot, ...), so every new layer is tested against the same simple
+//! open across writes and flushes, milestone 7 compaction (tiny level sizes,
+//! plus a manual `Compact`); later milestones add more (Snapshot, ...), so every new layer is tested against the same simple
 //! truth.
 
 use std::collections::BTreeMap;
@@ -17,7 +18,7 @@ use proptest::prelude::*;
 use std::sync::Arc;
 
 use strata::fs::SimFs;
-use strata::{Db, Options, SyncPolicy, WriteBatch};
+use strata::{CompactionOptions, Db, Options, SyncPolicy, WriteBatch};
 
 type Model = BTreeMap<Vec<u8>, Vec<u8>>;
 
@@ -44,6 +45,8 @@ enum Op {
     /// Drain the open iterator: it must return the model as it was at
     /// `IterStart`, whatever happened since.
     IterDrain,
+    /// Merge everything into one level.
+    Compact,
 }
 
 /// Tiny key alphabet (1–3 bytes from a..=e) so the same keys are hit often:
@@ -69,6 +72,7 @@ fn op() -> impl Strategy<Value = Op> {
         1 => Just(Op::Flush),
         1 => Just(Op::IterStart),
         1 => Just(Op::IterDrain),
+        1 => Just(Op::Compact),
     ]
 }
 
@@ -79,8 +83,22 @@ proptest! {
     fn db_matches_btreemap(ops in proptest::collection::vec(op(), 1..200)) {
         let fs = SimFs::new();
         let open = || {
-            // 256 bytes: a flush every dozen or so writes.
-            let opts = Options { sync: SyncPolicy::Always, memtable_size: 256, ..Options::default() };
+            // 256 bytes: a flush every dozen or so writes. Compaction sizes
+            // to match, so data reaches several levels and every compaction
+            // writes several outputs. The manifest refuses an overlapping
+            // L1+ edit, so a bad compaction fails the op loudly.
+            let opts = Options {
+                sync: SyncPolicy::Always,
+                memtable_size: 256,
+                compaction: CompactionOptions {
+                    l0_trigger: 2,
+                    level1_size: 512,
+                    level_multiplier: 2,
+                    table_target_size: 256,
+                    ..Default::default()
+                },
+                ..Options::default()
+            };
             Db::open_with_fs("/model", opts, Arc::new(fs.clone())).unwrap()
         };
         let mut db = open();
@@ -111,6 +129,7 @@ proptest! {
                     }
                 }
                 Op::Flush => db.flush().unwrap(),
+                Op::Compact => db.compact().unwrap(),
                 Op::Put(k, v) => {
                     db.put(&k, &v).unwrap();
                     model.insert(k, v);

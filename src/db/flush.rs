@@ -69,12 +69,17 @@ pub(crate) fn write_table(
 /// Any failure poisons the writer: the in-memory state may no longer match
 /// the files. `imm` stays readable until a version replaces it, so reads
 /// keep working.
+///
+/// Then, with automatic compaction on, compact while some level is over
+/// its target ([`super::compact::maybe_compact`]). A compaction that fails
+/// before its commit point returns its error without poisoning.
 pub(crate) fn flush_locked(inner: &DbInner, w: &mut Writer) -> Result<()> {
     let result = flush_steps(inner, w);
     if let Err(e) = &result {
         w.poisoned = Some(format!("flush failed: {e}"));
     }
-    result
+    result?;
+    super::compact::maybe_compact(inner, w)
 }
 
 fn flush_steps(inner: &DbInner, w: &mut Writer) -> Result<()> {
@@ -99,6 +104,7 @@ fn flush_steps(inner: &DbInner, w: &mut Writer) -> Result<()> {
 
     let number = w.versions.new_file_number();
     let table = write_table(fs, dir, number, &imm, &inner.options.table)?;
+    w.stats.flush_bytes += table.meta.file_size;
 
     let edit = VersionEdit {
         log_number: Some(new_log),

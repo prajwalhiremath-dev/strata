@@ -33,6 +33,7 @@
 //! and which logs still need replaying; the replay is written to a table,
 //! a new manifest is written, and `CURRENT` is pointed at it.
 
+mod compact;
 pub(crate) mod files;
 mod flush;
 mod recovery;
@@ -46,10 +47,12 @@ use parking_lot::{Mutex, RwLock};
 
 use crate::DbIter;
 use crate::batch::{BatchOp, MAX_VALUE_LEN, WriteBatch};
+use crate::compaction::pick::whole_level;
 use crate::fs::{FileLock, FileSystem, OsFs, SimFs};
 use crate::key::{MAX_SEQNO, SeqNo, ValueKind};
 use crate::memtable::{Lookup, Memtable};
 use crate::options::{Options, SyncPolicy};
+use crate::version::NUM_LEVELS;
 use crate::version::set::{Version, VersionSet};
 use crate::wal::WalWriter;
 use crate::{Error, Result};
@@ -101,6 +104,45 @@ struct Writer {
     poisoned: Option<String>,
     /// Held while open; dropping it releases the directory lock.
     lock: Option<Box<dyn FileLock>>,
+    /// Per level: the largest key of its last compaction, where the next
+    /// one starts (round-robin). In memory only; empty at open.
+    pointers: [Vec<u8>; NUM_LEVELS],
+    /// Counters since open, for [`Db::stats`].
+    stats: Counters,
+}
+
+#[derive(Default)]
+struct Counters {
+    flush_bytes: u64,
+    compaction_bytes_read: u64,
+    compaction_bytes_written: u64,
+    compactions: u64,
+    trivial_moves: u64,
+}
+
+/// What [`Db::stats`] reports: the shape of the tree now, and how much
+/// work flushes and compactions have done since the database was opened.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stats {
+    /// Tables and bytes per level, L0 first.
+    pub levels: [LevelStats; NUM_LEVELS],
+    /// Bytes of tables written by flushes.
+    pub flush_bytes: u64,
+    /// Bytes of input tables compactions read (trivial moves read nothing).
+    pub compaction_bytes_read: u64,
+    /// Bytes of output tables compactions wrote.
+    pub compaction_bytes_written: u64,
+    /// Compactions that rewrote tables.
+    pub compactions: u64,
+    /// Compactions that only moved one table down a level.
+    pub trivial_moves: u64,
+}
+
+/// One level in [`Stats`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct LevelStats {
+    pub tables: usize,
+    pub bytes: u64,
 }
 
 impl Db {
@@ -152,6 +194,8 @@ impl Db {
                     writes_since_sync: 0,
                     poisoned: None,
                     lock: Some(lock),
+                    pointers: Default::default(),
+                    stats: Counters::default(),
                 }),
                 visible_seqno: AtomicU64::new(r.last_seqno),
                 closed: Arc::new(AtomicBool::new(false)),
@@ -283,19 +327,31 @@ impl Db {
         DbIter::new(state, snapshot, start, end, self.inner.closed.clone())
     }
 
-    /// A snapshot seqno and the sources to search.
+    /// A snapshot seqno and the sources to search, taken **together**,
+    /// under one read guard on the state, so no flush or compaction can
+    /// install a new state between the two loads.
     ///
-    /// The seqno is loaded **first**. If the state were taken first, a flush
-    /// could swap in a new memtable, a writer could put seqno `s` into it and
-    /// publish `s`, and we would then read with snapshot `s` from the old
-    /// state, which doesn't contain it. The other way round is safe: entries
-    /// only move from newer to older sources, and every state keeps `imm`
-    /// until its table is in the version, so anything at or below the
-    /// snapshot is in the state we take.
+    /// Until milestone 7 it was enough to load the seqno first, because
+    /// entries only moved from newer sources to older ones (chapter 04).
+    /// Compaction breaks that: it *deletes* versions a newer one shadows.
+    /// Without the guard, a reader could load snapshot 8; a writer could
+    /// then put `k@9`, flush, and compact away the older `k@5`; and the
+    /// reader would load a state holding only `k@9`, which it may not see,
+    /// and answer "not found" for a key that always existed.
+    ///
+    /// With the guard:
+    ///
+    /// - every state installed before we took it holds everything at or
+    ///   below the seqno (writers insert into the current memtable, and a
+    ///   flush keeps `imm` until its table is in the version);
+    /// - compaction runs under the writer lock, where every assigned seqno
+    ///   is already published, and drops only versions shadowed by one at
+    ///   or below that seqno, so any snapshot taken alongside its new state
+    ///   still sees the newest version it should.
     fn read_view(&self) -> (SeqNo, Arc<ReadState>) {
+        let guard = self.inner.state.read();
         let snapshot = self.inner.visible_seqno.load(Ordering::Acquire);
-        let state = self.inner.state.read().clone();
-        (snapshot, state)
+        (snapshot, guard.clone())
     }
 
     /// Write the memtable to an L0 table now, and delete its log. Does
@@ -311,6 +367,60 @@ impl Db {
             return Ok(());
         }
         flush::flush_locked(&self.inner, &mut w)
+    }
+
+    /// Merge everything into one level: flush the memtable, then compact
+    /// each non-empty level below the deepest one wholly into the next.
+    /// Afterwards no shadowed version and no tombstone is left, and a scan
+    /// examines one entry per row. Runs whether or not automatic
+    /// compaction is on. A failure before a compaction's commit point
+    /// returns the error without poisoning (chapter 07).
+    pub fn compact(&self) -> Result<()> {
+        let mut w = self.inner.writer.lock();
+        self.check_open()?;
+        if let Some(reason) = &w.poisoned {
+            return Err(Error::Poisoned(reason.clone()));
+        }
+        if !self.inner.state.read().mem.is_empty() {
+            flush::flush_locked(&self.inner, &mut w)?;
+        }
+        let bottom = {
+            let v = w.versions.current(); // dropped before compacting
+            (1..NUM_LEVELS)
+                .rev()
+                .find(|&l| !v.files(l).is_empty())
+                .unwrap_or(1)
+        };
+        for level in 0..bottom {
+            // Bound first: a temporary in the `if let` would stay alive
+            // through the compaction and keep its inputs from deletion.
+            let c = whole_level(&w.versions.current(), level);
+            if let Some(c) = c {
+                compact::run_compaction(&self.inner, &mut w, c)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The tree's shape and the work done since open (chapter 07).
+    pub fn stats(&self) -> Stats {
+        let w = self.inner.writer.lock();
+        let v = w.versions.current();
+        let mut levels = [LevelStats::default(); NUM_LEVELS];
+        for (l, s) in levels.iter_mut().enumerate() {
+            *s = LevelStats {
+                tables: v.files(l).len(),
+                bytes: v.level_bytes(l),
+            };
+        }
+        Stats {
+            levels,
+            flush_bytes: w.stats.flush_bytes,
+            compaction_bytes_read: w.stats.compaction_bytes_read,
+            compaction_bytes_written: w.stats.compaction_bytes_written,
+            compactions: w.stats.compactions,
+            trivial_moves: w.stats.trivial_moves,
+        }
     }
 
     /// Sync the log, release the directory lock and close. Further operations

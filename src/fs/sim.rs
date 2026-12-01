@@ -43,6 +43,8 @@ struct State {
     /// Bumped by every crash; handles from an older epoch are dead.
     epoch: u64,
     fail_next_append: bool,
+    /// Fail the next append to a file whose name starts with this.
+    fail_append_prefix: Option<String>,
     fail_next_sync: bool,
     /// Mutating calls allowed before the simulated process dies.
     kill_after: Option<usize>,
@@ -138,6 +140,7 @@ impl State {
         self.replaced.clear();
         self.locks.clear();
         self.fail_next_append = false;
+        self.fail_append_prefix = None;
         self.fail_next_sync = false;
         self.kill_after = None;
         self.killed = false;
@@ -265,6 +268,13 @@ impl SimFs {
         self.state.lock().fail_next_append = true;
     }
 
+    /// The next `append` to a file whose name starts with `prefix` (for
+    /// example `"MANIFEST-"`) fails with an I/O error and writes nothing.
+    /// Appends to other files are unaffected.
+    pub fn fail_next_append_to(&self, prefix: &str) {
+        self.state.lock().fail_append_prefix = Some(prefix.to_string());
+    }
+
     /// The next `sync` fails with an I/O error.
     pub fn fail_next_sync(&self) {
         self.state.lock().fail_next_sync = true;
@@ -331,6 +341,15 @@ impl WritableFile for SimHandle {
         let mut st = self.state.lock();
         self.check(&mut st)?;
         if std::mem::take(&mut st.fail_next_append) {
+            return Err(sim_err("append failed"));
+        }
+        let name = self.path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+        if st
+            .fail_append_prefix
+            .as_deref()
+            .is_some_and(|p| name.starts_with(p))
+        {
+            st.fail_append_prefix = None;
             return Err(sim_err("append failed"));
         }
         st.files
@@ -716,6 +735,20 @@ mod tests {
         assert!(matches!(f.append(b"lost"), Err(Error::Io(_))));
         f.append(b"!").unwrap();
         assert_eq!(fs.read(&p).unwrap(), b"ok!");
+    }
+
+    #[test]
+    fn fail_next_append_to_hits_only_matching_files() {
+        let (fs, p) = setup();
+        let other = p.with_file_name("MANIFEST-000002");
+        let mut f = fs.create(&p).unwrap();
+        let mut m = fs.create(&other).unwrap();
+        fs.fail_next_append_to("MANIFEST-");
+        f.append(b"ok").unwrap();
+        assert!(matches!(m.append(b"lost"), Err(Error::Io(_))));
+        m.append(b"!").unwrap();
+        assert_eq!(fs.read(&p).unwrap(), b"ok");
+        assert_eq!(fs.read(&other).unwrap(), b"!");
     }
 
     #[test]
