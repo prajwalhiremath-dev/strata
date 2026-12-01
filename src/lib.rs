@@ -18,6 +18,8 @@
 
 mod batch;
 mod coding;
+#[allow(dead_code)] // TEMP(M7 Task 3): used once compaction is wired in
+mod compaction;
 mod db;
 mod error;
 pub mod fs;
@@ -33,5 +35,5 @@ pub use batch::{MAX_VALUE_LEN, WriteBatch};
 pub use db::{Db, MAX_KEY_LEN};
 pub use error::{Error, Result};
 pub use iter::DbIter;
-pub use options::{Options, SyncPolicy};
+pub use options::{CompactionOptions, Options, SyncPolicy};
 pub use sstable::TableOptions;

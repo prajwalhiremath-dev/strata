@@ -177,7 +177,7 @@ This is what makes crash testing possible without pulling the power cord.
 - **Deviations in M4:**
   - **Flush runs on the writer's thread.** A write that triggers it waits for it. The background flush thread arrives in M8 with group commit.
   - **`scan` collects the results from every source into memory** before returning them. Streaming merging iterators are M6. *Resolved in M6: `scan` collects from the streaming `Db::iter`.*
-  - **L0 grows without bound.** Every flush adds a table and reads check all of them. Compaction is M7.
+  - **L0 grows without bound.** Every flush adds a table and reads check all of them. Compaction is M7. *Resolved in M7.*
   - **The directory listing is the source of truth for live tables** until the manifest in M5. It works for adding one file at a time. It can't express "replace these five files with these three" atomically, which compaction needs. That's the motivation for M5.
   - **The table footer grows from 48 to 56 bytes, and the format version goes from 1 to 2.** Chapter 03 said M4 wouldn't need a new format. That was true for the filter, but storing `max_seqno` does need one, and the chapter gets a correction.
 
@@ -196,8 +196,8 @@ This is what makes crash testing possible without pulling the power cord.
   - **Tables lose the `.sst.tmp`-then-rename step from M4.** The manifest edit is the commit point now, so a half-written table is an orphan, not a risk.
   - **M4's replay-skip invariant is replaced by `log_number`.**
   - **Milestone 4 directories are refused** ("CURRENT is missing"), with no migration.
-  - **The manifest is rotated only at open.** Size-based rotation comes when compaction makes edits frequent (M7).
-  - **`Version` has 7 levels but only L0 is used** until compaction (M7). Deleted-file edits and reference-counted deletion are built and tested now, but only tests exercise them until M7.
+  - **The manifest is rotated only at open.** Size-based rotation comes when compaction makes edits frequent (M7). *Resolved in M7: it also rotates by size.*
+  - **`Version` has 7 levels but only L0 is used** until compaction (M7). Deleted-file edits and reference-counted deletion are built and tested now, but only tests exercise them until M7. *Resolved in M7.*
   - **Table files are opened once per open and kept open** (one descriptor per live table). A table cache with a size limit is out of scope.
 
 **Milestone 6 additions** (decided while planning M6):
@@ -209,9 +209,31 @@ This is what makes crash testing possible without pulling the power cord.
 - **Deviations in M6:**
   - **Iteration is forward only.** No reverse scans.
   - **No public snapshots yet.** An iterator sees the snapshot taken when it was created; `Db::snapshot()` comes with M8.
-  - **Level 1+ read paths run only in tests** until compaction (M7) creates those levels.
+  - **Level 1+ read paths run only in tests** until compaction (M7) creates those levels. *Resolved in M7.*
   - **The memtable cursor re-seeks under the read lock on every step** (O(log n) per `next`, plus a copy of the key and value). A lock-free skiplist iterator would avoid both.
   - **The public `TableIter` type becomes `TableIter<T>`.** `Table::iter` keeps working; `Table::iter_arc` returns a cursor that owns an `Arc<Table>`.
+
+**Milestone 7 additions** (decided while planning M7):
+- **Options.** `Options.compaction: CompactionOptions { auto (true), l0_trigger (4), level1_size (10 MiB), level_multiplier (10), table_target_size (2 MiB) }` and `Options.max_manifest_size` (4 MiB). Validated at open (`l0_trigger`, `level1_size`, `table_target_size` and `max_manifest_size` ≥ 1, `level_multiplier` ≥ 2), so a bad value is `InvalidArgument` before any write. Level `n ≥ 1` targets `level1_size · level_multiplier^(n−1)` bytes (saturating).
+- **Scores.** L0: tables / `l0_trigger`. L1–L5: bytes / target. L6, the last level, is never a source. The highest score ≥ 1 is compacted; on a tie, the lower level.
+- **Inputs.**
+  - **From L0:** all L0 tables, so an older overlapping L0 table never stays above newer data that moved down.
+  - **From level ≥ 1:** the first table whose `smallest` is after the level's pointer (wrapping), grown while a neighbour shares a boundary user key, so a key whose versions straddle two tables moves down whole. The pointer becomes the inputs' `largest`; pointers live in memory and start empty at open.
+  - **Target level:** every table whose user-key range overlaps the sources' user-key range, inclusive. Internal-key overlap would miss an older version of a boundary key, and a dropped tombstone could then uncover it.
+  - **Trivial move:** one source table at level ≥ 1 with no target tables changes level with no rewrite.
+- **Drop rule** (`smallest_snapshot` = the writer's `last_seqno` in M7). In internal-key order: an entry is dropped when an earlier entry for the same user key has `seqno ≤ smallest_snapshot`; a `Delete` with `seqno ≤ smallest_snapshot` is also dropped when no level deeper than the output level has a table whose user-key range holds the key. A dropped tombstone still counts as the earlier entry, so older versions behind it are dropped too.
+- **Outputs** are cut when the current table's estimated size reaches `table_target_size` and the next entry's user key differs, so a user key never spans two outputs. If nothing survives, no table is written.
+- **Commit order:** outputs finished (each synced); directory synced; one manifest edit deleting the inputs and adding the outputs, appended and synced (**the commit point**); the new version installed; obsolete files deleted (tables an older version a reader holds are kept).
+- **Failure policy.** A failure before the commit point changes nothing: the database is not poisoned, outputs already written are removed best-effort, and the call that ran the compaction (a write that flushed, `Db::flush` or `Db::compact`) returns the error; a write that gets it was neither logged nor applied. A failure at or after the commit point poisons, as a failed flush does.
+- **`read_view` loads the seqno and the state under one `state.read()` guard.** M4's argument ("entries only move from newer to older sources") no longer holds once compaction deletes shadowed versions: a reader could load snapshot 8, a writer could put `k@9`, flush, and compaction drop `k@5`, and the reader would then load a state with no version of `k` it may see. Under the guard no state is installed between the two loads, and compaction runs under the writer lock where `last_seqno == visible_seqno`, so a snapshot taken with the new state is ≥ every seqno compaction judged by.
+- **When it runs.** After every successful flush (including `Db::flush`), while `auto` and some score is ≥ 1. Not at open or close. **`Db::compact()`** flushes, then compacts each non-empty level `n` below `max(1, deepest non-empty level)` whole into `n + 1`, leaving all data in one level with no shadowed versions and no tombstones.
+- **`Db::stats() -> Stats`**: tables and bytes per level, plus flush bytes, compaction bytes read and written, compactions and trivial moves since open.
+- **Manifest rotation.** After an edit is appended, if the manifest is ≥ `max_manifest_size`: allocate a number, write a new manifest holding `state.snapshot()`, replace `CURRENT`, and switch to it; the old manifest becomes obsolete. A failure here poisons.
+- **Deviations in M7:**
+  - **Compaction runs inline, after each flush, on the flushing thread, with the writer lock held.** A write that triggers a flush also waits for the compactions it causes. The background thread arrives in M8 with the background flush and group commit.
+  - **Compaction pointers aren't persisted.** They reset at open.
+  - **No grandparent-overlap limit on output size.** Outputs are cut on size only.
+  - **`smallest_snapshot` is the writer's `last_seqno`** until public snapshots (M8). Open iterators read their own version's tables, which compaction never changes.
 
 ## 6. Testing strategy
 

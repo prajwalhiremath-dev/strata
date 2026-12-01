@@ -164,6 +164,17 @@ impl TableBuilder {
         Ok(())
     }
 
+    /// Bytes written so far plus the open data block: about the size the
+    /// file would have if it were finished now, minus the index, filter
+    /// and footer. Compaction cuts its outputs on it.
+    pub fn estimated_size(&self) -> u64 {
+        if self.data.is_empty() {
+            self.offset
+        } else {
+            self.offset + self.data.estimated_size() as u64
+        }
+    }
+
     /// Write the last data block, the filter, the index and the footer, then
     /// sync the file.
     pub fn finish(mut self) -> Result<TableMeta> {
@@ -279,6 +290,30 @@ mod tests {
             it.next().unwrap();
         }
         n
+    }
+
+    #[test]
+    fn estimated_size_grows() {
+        let (fs, mut b) = setup(TableOptions::default());
+        let mut last = b.estimated_size();
+        assert_eq!(last, 0);
+        for i in 0..2000u32 {
+            b.add(&ik(format!("key{i:06}").as_bytes(), 1), &[7u8; 40])
+                .unwrap();
+            let now = b.estimated_size();
+            assert!(now > last, "entry {i}: {now} <= {last}");
+            last = now;
+        }
+        let meta = b.finish().unwrap();
+        assert!(
+            meta.file_size + 4096 >= last,
+            "{} vs {last}",
+            meta.file_size
+        );
+        assert_eq!(
+            fs.file_len(Path::new("/t/1.sst")).unwrap() as u64,
+            meta.file_size
+        );
     }
 
     #[test]

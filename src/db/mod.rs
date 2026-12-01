@@ -128,6 +128,12 @@ impl Db {
         // Checked now, not at the first flush: a bad option there would
         // poison a database that had been accepting writes.
         options.table.validate()?;
+        options.compaction.validate()?;
+        if options.max_manifest_size == 0 {
+            return Err(Error::InvalidArgument(
+                "max_manifest_size must be at least 1".into(),
+            ));
+        }
         let dir = path.as_ref().to_path_buf();
         fs.create_dir_all(&dir)?;
         let lock = fs.lock(&dir.join(LOCK_FILE))?;
