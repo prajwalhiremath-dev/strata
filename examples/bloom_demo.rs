@@ -111,6 +111,12 @@ fn flush_lifecycle(dir: &Path) -> strata::Result<()> {
         dir,
         Options {
             memtable_size: 64 * 1024,
+            // This part shows flushes adding L0 tables (chapter 04).
+            // Compaction (chapter 07) would merge them as they appear.
+            compaction: strata::CompactionOptions {
+                auto: false,
+                ..Default::default()
+            },
             ..Options::default()
         },
     )?;

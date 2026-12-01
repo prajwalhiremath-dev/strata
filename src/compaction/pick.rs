@@ -74,8 +74,8 @@ pub(crate) fn whole_level(v: &Version, level: usize) -> Option<Compaction> {
     })
 }
 
-/// The first table after `pointer` (wrapping), plus every neighbour that
-/// shares a boundary user key with the run picked so far.
+/// The first table after `pointer` (wrapping), grown to the neighbours
+/// that share a boundary user key with it.
 fn one_with_neighbours(files: &[Arc<TableFile>], pointer: &[u8]) -> Vec<Arc<TableFile>> {
     let start = if pointer.is_empty() {
         0
@@ -85,7 +85,12 @@ fn one_with_neighbours(files: &[Arc<TableFile>], pointer: &[u8]) -> Vec<Arc<Tabl
             .position(|t| compare_encoded(&t.meta.smallest, pointer).is_gt())
             .unwrap_or(0)
     };
-    let (mut lo, mut hi) = (start, start);
+    grow(files, start, start)
+}
+
+/// `files[lo..=hi]` grown while a neighbour shares a boundary user key with
+/// the run: a key whose versions straddle two tables must move as a whole.
+fn grow(files: &[Arc<TableFile>], mut lo: usize, mut hi: usize) -> Vec<Arc<TableFile>> {
     while lo > 0 && user_key(&files[lo - 1].meta.largest) == user_key(&files[lo].meta.smallest) {
         lo -= 1;
     }
@@ -97,7 +102,12 @@ fn one_with_neighbours(files: &[Arc<TableFile>], pointer: &[u8]) -> Vec<Arc<Tabl
     files[lo..=hi].to_vec()
 }
 
-/// Tables of `files` whose user-key range overlaps the sources' (inclusive).
+/// Tables of `files` (one level >= 1, sorted, disjoint) whose user-key range
+/// overlaps the sources' (inclusive), grown to boundary-sharing
+/// neighbours. Without the growth, a target table ending in a tombstone
+/// could be merged while its neighbour holding the older version stays
+/// behind; the merge would drop the tombstone (nothing deeper holds the
+/// key) and uncover that older version.
 fn overlapping(files: &[Arc<TableFile>], sources: &[Arc<TableFile>]) -> Vec<Arc<TableFile>> {
     let Some(lo) = sources.iter().map(|t| user_key(&t.meta.smallest)).min() else {
         return Vec::new();
@@ -107,11 +117,15 @@ fn overlapping(files: &[Arc<TableFile>], sources: &[Arc<TableFile>]) -> Vec<Arc<
         .map(|t| user_key(&t.meta.largest))
         .max()
         .expect("non-empty");
-    files
-        .iter()
-        .filter(|t| user_key(&t.meta.smallest) <= hi && user_key(&t.meta.largest) >= lo)
-        .cloned()
-        .collect()
+    let hits: Vec<usize> = (0..files.len())
+        .filter(|&i| {
+            user_key(&files[i].meta.smallest) <= hi && user_key(&files[i].meta.largest) >= lo
+        })
+        .collect();
+    match (hits.first(), hits.last()) {
+        (Some(&first), Some(&last)) => grow(files, first, last),
+        _ => Vec::new(),
+    }
 }
 
 #[cfg(test)]
@@ -280,6 +294,36 @@ mod tests {
             vec![2],
             "k@3 sorts after k@5, but holds an older version of k"
         );
+    }
+
+    /// The target level's own straddle: X ends with a tombstone for m and Y
+    /// holds an older m. Taking X without Y would let the merge drop the
+    /// tombstone (nothing deeper) and uncover Y's m@5.
+    #[test]
+    fn target_expands_straddling_neighbour() {
+        let fs = SimFs::new();
+        let src = t(&fs, 1, &[("c", 9), ("j", 9)]);
+        let x = build_table(
+            &fs,
+            2,
+            &[
+                (
+                    InternalKey::new(b"h", 1, ValueKind::Put).encode(),
+                    b"v".to_vec(),
+                ),
+                (
+                    InternalKey::new(b"m", 7, ValueKind::Delete).encode(),
+                    Vec::new(),
+                ),
+            ],
+        );
+        let y = t(&fs, 3, &[("m", 5), ("z", 1)]);
+        let v = levels(vec![vec![], vec![src], vec![x, y]]);
+        let c = pick(&v, &opts(4, 1, 1_000_000), &no_pointers()).unwrap();
+        assert_eq!(c.level, 1);
+        assert_eq!(numbers(&c.inputs[1]), vec![2, 3], "Y shares m with X");
+        let w = whole_level(&v, 1).unwrap();
+        assert_eq!(numbers(&w.inputs[1]), vec![2, 3]);
     }
 
     #[test]

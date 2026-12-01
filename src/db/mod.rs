@@ -18,7 +18,8 @@
 //!
 //! 1. validate the whole batch (nothing is applied if any key/value is bad)
 //! 2. refuse if closed or poisoned
-//! 3. if the memtable is full, flush it first ([`flush`])
+//! 3. if the memtable is full, flush it first ([`flush`]), then compact
+//!    while some level is over its target ([`compact`], chapter 07)
 //! 4. assign consecutive sequence numbers
 //! 5. append the encoded batch to the WAL, and sync per [`SyncPolicy`]
 //! 6. insert every entry into the memtable
@@ -371,9 +372,11 @@ impl Db {
 
     /// Merge everything into one level: flush the memtable, then compact
     /// each non-empty level below the deepest one wholly into the next.
-    /// Afterwards no shadowed version and no tombstone is left, and a scan
-    /// examines one entry per row. Runs whether or not automatic
-    /// compaction is on. A failure before a compaction's commit point
+    /// Everything rewritten loses its shadowed versions, and the last step,
+    /// with nothing deeper, drops its tombstones too. Tables already at the
+    /// deepest level that nothing above overlaps aren't rewritten, so a
+    /// tombstone a trivial move carried there stays. Runs whether or not
+    /// automatic compaction is on. A failure before a compaction's commit point
     /// returns the error without poisoning (chapter 07).
     pub fn compact(&self) -> Result<()> {
         let mut w = self.inner.writer.lock();

@@ -242,6 +242,16 @@ fn trivial_move_rewrites_nothing() {
     for i in (0..3000).step_by(97) {
         assert_eq!(db.get(&key(i)).unwrap(), Some(b"sequential".to_vec()));
     }
+    // A table moved under its old number reopens at its new level.
+    db.flush().unwrap();
+    let levels = db.stats().levels;
+    db.close().unwrap();
+    drop(db);
+    let db = open_with(&fs, small()).unwrap();
+    assert_eq!(db.stats().levels, levels);
+    for i in (0..3000).step_by(97) {
+        assert_eq!(db.get(&key(i)).unwrap(), Some(b"sequential".to_vec()));
+    }
 }
 
 #[test]
@@ -421,4 +431,50 @@ fn reads_never_miss_during_compaction() {
         r.join().expect("a reader saw k missing or going backwards");
     }
     assert!(db.stats().compactions > 10);
+}
+
+#[test]
+fn failed_compaction_removes_its_outputs() {
+    let fs = SimFs::new();
+    let o = Options {
+        memtable_size: 64 * 1024,
+        compaction: CompactionOptions {
+            auto: false,
+            table_target_size: 1024,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let db = open_with(&fs, o.clone()).unwrap();
+    for i in 0..400 {
+        db.put(&key(i), &[b'x'; 100]).unwrap();
+    }
+    db.flush().unwrap();
+    db.put(b"zzz", b"newer").unwrap();
+    db.flush().unwrap();
+    let before = sst_files(&fs);
+    assert_eq!(before.len(), 2);
+    // Damage a block in the middle of the big table: the merge has
+    // already written several outputs when it reaches it.
+    let big = before
+        .iter()
+        .max_by_key(|n| fs.file_len(&Path::new(DIR).join(n.as_str())).unwrap())
+        .unwrap();
+    let path = Path::new(DIR).join(big.as_str());
+    let len = fs.file_len(&path).unwrap();
+    fs.corrupt_byte(&path, len / 3);
+
+    let err = db.compact().expect_err("the damaged block is read");
+    assert!(matches!(err, Error::Corruption(_)), "{err:?}");
+    assert_eq!(
+        sst_files(&fs),
+        before,
+        "outputs written before the error are removed"
+    );
+    db.put(b"after", b"ok").unwrap();
+    assert_eq!(
+        db.get(b"after").unwrap(),
+        Some(b"ok".to_vec()),
+        "not poisoned"
+    );
 }
